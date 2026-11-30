@@ -64,9 +64,15 @@ def _ai_context(state: dict, agent: dict, evaluation: dict | None = None) -> dic
         "scenario_id": state.get("scenario_id"),
         "scenario": state["scenario"],
         "parameters": state.get("parameters", {}),
+        "offer_fields": state.get("offer_fields", []),
         "mode": "simulation" if state["mode"] == "sim" else "practice",
+        # A participant receives its own full persona/constraints, but only public
+        # identities of the other participants. This prevents cross-agent strategy leakage.
         "agent": agent,
-        "agents": state["agents"],
+        "agents": [
+            {key: participant.get(key) for key in ("id", "name", "role", "type", "is_human")}
+            for participant in state["agents"]
+        ],
         "current_round": state["current_round"],
         "max_rounds": state["max_rounds"],
         "current_offer": state.get("current_offer"),

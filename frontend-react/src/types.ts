@@ -132,3 +132,17 @@ export type ServerEvent =
 export type ClientEvent =
   | { type: 'start' }
   | { type: 'human_turn'; action: Action; message: string; offer: Offer | null };
+
+export interface VendorPricingStartRequest {
+  number_of_vendors: number; product: string; quantity: number;
+  context?: string; currency?: string; max_rounds: number; vendor_names?: string[];
+}
+export interface VendorPricingVendorSession {
+  vendor_id: string; vendor_name: string; strategy: string; session_id: string; status: string;
+  current_round?: number; max_rounds?: number; final_quote?: Offer | null;
+}
+export interface VendorPricingSession {
+  pricing_session_id: string; scenario_id: string; product: string; quantity: number;
+  context: string; currency: string; max_rounds: number; number_of_vendors: number;
+  negotiation_visibility: 'private'; vendors: VendorPricingVendorSession[];
+}

@@ -90,7 +90,7 @@ def get_frontend_session(negotiation_id: str):
         "scenario_id": state["scenario_id"],
         "scenario_name": state["scenario_name"],
         "mode": "simulation" if state["mode"] == "sim" else "practice",
-        "user_agent_id": state["user_agent_id"],
+        "user_agent_id": state.get("user_agent_id"),
         "max_rounds": state["max_rounds"],
         "agents": [
             {key: agent.get(key, default) for key, default in (

@@ -29,6 +29,7 @@ function ConfigForm({ scenario }: { scenario: Scenario }) {
   const [mode, setMode] = useState<Mode>('simulation');
   const [userAgentId, setUserAgentId] = useState<string | null>(null);
   const [maxRounds, setMaxRounds] = useState(scenario.default_max_rounds);
+  const [numberOfVendors, setNumberOfVendors] = useState(3);
   const [params, setParams] = useState<Record<string, string>>({});
   const [agents, setAgents] = useState<AgentOverride[]>(
     scenario.agents.map((a) => ({ id: a.id, name: a.name, goals: a.goals, personality: a.personality })),
@@ -44,7 +45,8 @@ function ConfigForm({ scenario }: { scenario: Scenario }) {
     setAgents((prev) => prev.map((a) => (a.id === id ? { ...a, ...patch } : a)));
 
   const missing = scenario.parameters.filter((p) => p.required && !params[p.key]?.trim());
-  const canStart = missing.length === 0 && maxRounds > 0 && !submitting;
+  const quantityMissing = scenario.id === 'vendor-pricing' && !params.quantity?.trim();
+  const canStart = missing.length === 0 && !quantityMissing && maxRounds > 0 && !submitting;
 
   const start = async () => {
     setSubmitting(true);
@@ -55,6 +57,18 @@ function ConfigForm({ scenario }: { scenario: Scenario }) {
         const raw = params[p.key]?.trim();
         if (raw) parameters[p.key] = p.type === 'number' ? Number(raw) : raw;
       }
+      if (scenario.id === 'vendor-pricing') {
+        const product = String(parameters.product ?? '').trim();
+        const quantity = Number(params.quantity?.trim() || parameters.quantity);
+        if (!Number.isInteger(quantity) || quantity <= 0) throw new Error('Enter a valid positive quantity.');
+        const pricingSession = await api.startVendorPricing({
+          number_of_vendors: numberOfVendors, product, quantity,
+          context: String(parameters.context ?? ''), currency: 'INR', max_rounds: maxRounds,
+        });
+        navigate(`/vendor-pricing/${pricingSession.pricing_session_id}`);
+        return;
+      }
+
       const { session_id } = await api.createSession({
         scenario_id: scenario.id, mode, max_rounds: maxRounds, parameters, agents,
         user_agent_id: mode === 'practice' ? userAgentId : null,
@@ -111,7 +125,27 @@ function ConfigForm({ scenario }: { scenario: Scenario }) {
         </section>
       )}
 
-      <section>
+      {scenario.id === 'vendor-pricing' && !scenario.parameters.some((p) => p.key === 'quantity') && (
+        <section className="card max-w-xl p-4">
+          <label className="block text-sm font-medium" htmlFor="purchase-quantity">Required quantity <span className="text-brick">*</span></label>
+          <input id="purchase-quantity" className="input mt-1" type="number" min="1" step="1"
+            placeholder="e.g. 50" value={params.quantity ?? ''}
+            onChange={(e) => setParams({ ...params, quantity: e.target.value })} />
+        </section>
+      )}
+
+      {scenario.id === 'vendor-pricing' && (
+        <section className="card max-w-xl p-4">
+          <label className="block text-sm font-semibold" htmlFor="vendor-count">Number of independent vendor agents</label>
+          <p className="mt-1 text-xs text-ink-soft">Each vendor gets a separate private negotiation session with the buyer.</p>
+          <select id="vendor-count" className="input mt-2" value={numberOfVendors}
+            onChange={(e) => setNumberOfVendors(Number(e.target.value))}>
+            {Array.from({ length: 10 }, (_, i) => i + 1).map((n) => <option key={n} value={n}>{n} vendor{n === 1 ? '' : 's'}</option>)}
+          </select>
+        </section>
+      )}
+
+      {scenario.id !== 'vendor-pricing' && <section>
         <h2 className="mb-3 text-lg font-semibold">Agents</h2>
         <div className="grid gap-4 lg:grid-cols-2">
           {scenario.agents.map((base, i) => {
@@ -163,7 +197,7 @@ function ConfigForm({ scenario }: { scenario: Scenario }) {
             );
           })}
         </div>
-      </section>
+      </section>}
 
       <section className="max-w-xs">
         <label className="text-sm font-medium">
@@ -175,7 +209,7 @@ function ConfigForm({ scenario }: { scenario: Scenario }) {
 
       {submitError && <ErrorBox message={submitError} />}
       <div className="flex items-center gap-3">
-        <button className="btn-primary" disabled={!canStart} onClick={start}>{submitting ? 'Starting…' : 'Start negotiation'}</button>
+        <button className="btn-primary" disabled={!canStart} onClick={start}>{submitting ? 'Starting…' : scenario.id === 'vendor-pricing' ? 'Create vendor agents' : 'Start negotiation'}</button>
         {missing.length > 0 && <span className="text-sm text-ink-soft">Fill in: {missing.map((m) => m.label).join(', ')}</span>}
       </div>
     </div>
