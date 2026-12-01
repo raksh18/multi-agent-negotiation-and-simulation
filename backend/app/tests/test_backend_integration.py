@@ -12,7 +12,9 @@ from main import app
 
 
 @pytest.fixture(autouse=True)
-def reset_runtime():
+def reset_runtime(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "disabled")
+
     negotiation_service.orchestrator = OrchestratorAgent()
     from app.routers import websocket
     websocket.orchestrator = negotiation_service.orchestrator
@@ -20,7 +22,6 @@ def reset_runtime():
     configure_agents()
     yield
     configure_agents()
-
 
 @pytest.fixture
 def client():
@@ -40,6 +41,14 @@ def start_body(mode="simulation", user_agent_id=None, max_rounds=3):
             {"id": "vendor", "name": "Vendor", "goals": ["Margin"], "personality": "aggressive"},
         ],
     }
+
+TEST_VENDOR_OFFER = {
+    "unit_price": 100,
+    "quantity": 10,
+    "delivery_days": 10,
+    "payment_terms_days": 30,
+    "warranty_months": 12,
+}
 
 
 def create_session(client, **updates):
@@ -253,7 +262,7 @@ def test_websocket_simulation_uses_injected_reasoning_agent(client):
     class StubReasoner:
         async def generate_turn(self, context):
             if context["agent"]["id"] == "buyer":
-                return {"action": "offer", "offer": {"unit_price": 100}, "message": "Test proposal"}
+                return {"action": "offer", "offer": TEST_VENDOR_OFFER.copy(), "message": "Test proposal"}
             return {"action": "accept", "offer": None, "message": "Test acceptance"}
 
     class StubEvaluator:
@@ -278,7 +287,7 @@ def test_websocket_simulation_uses_injected_reasoning_agent(client):
 def test_ai_turn_waits_for_evaluator_instead_of_inventing_decision(client):
     class StubReasoner:
         async def generate_turn(self, context):
-            return {"action": "offer", "offer": {"unit_price": 100}, "message": "Test proposal"}
+            return {"action": "offer", "offer": TEST_VENDOR_OFFER.copy(), "message": "Test proposal"}
 
     configure_agents(reasoning_agent=StubReasoner())
     session_id = create_session(client)
@@ -298,11 +307,11 @@ def test_evaluator_data_is_used_without_fabricating_report_metrics(client):
         async def generate_turn(self, context):
             if context["agent"]["id"] == "vendor":
                 return {"action": "accept", "message": "Test acceptance"}
-            return {"action": "offer", "offer": {"unit_price": 100}, "message": "Test proposal"}
+            return {"action": "offer", "offer": TEST_VENDOR_OFFER.copy(), "message": "Test proposal"}
 
     class StubEvaluator:
         async def evaluate_offer(self, context):
-            assert context["current_offer"] == {"unit_price": 100}
+            assert context["current_offer"] == TEST_VENDOR_OFFER
             return {
                 "decision": "accept",
                 "agents": {

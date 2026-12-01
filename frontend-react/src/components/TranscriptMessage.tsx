@@ -1,12 +1,25 @@
 import { useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
-import type { Turn } from '../types';
+import type { OfferField, Turn } from '../types';
 import { formatValue, humanize } from '../lib/utils';
 import StanceBadge from './StanceBadge';
 
-interface Props { turn: Turn; color: string; isYou: boolean }
 
-export default function TranscriptMessage({ turn, color, isYou }: Props) {
+interface Props {
+  turn: Turn;
+  color: string;
+  isYou: boolean;
+  offerFields: import('../types').OfferField[];
+  currency: string;
+}
+
+export default function TranscriptMessage({
+  turn,
+  color,
+  isYou,
+  offerFields,
+  currency,
+}: Props) {
   const [open, setOpen] = useState(false);
   return (
     <article className="card p-4" style={{ borderLeft: `4px solid ${color}` }}>
@@ -19,13 +32,26 @@ export default function TranscriptMessage({ turn, color, isYou }: Props) {
       <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed">{turn.message}</p>
 
       {turn.offer && Object.keys(turn.offer).length > 0 && (
-        <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1 rounded-md bg-paper p-3 text-sm sm:grid-cols-3">
-          {Object.entries(turn.offer).map(([k, v]) => (
-            <div key={k}>
-              <dt className="text-xs text-ink-soft">{humanize(k)}</dt>
-              <dd className="font-medium">{formatValue(v)}</dd>
-            </div>
-          ))}
+        <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 rounded-md bg-paper p-3 text-sm sm:grid-cols-3">
+          {Object.entries(turn.offer).map(([key, value]) => {
+            const field = offerFields.find((item: OfferField) => item.key === key);
+            const label = field?.label ?? humanize(key);
+
+            let formattedValue = formatValue(value);
+
+            if (key === 'unit_price' && typeof value === 'number') {
+              formattedValue = `${currency} ${formatValue(value)}`;
+            } else if (field?.unit) {
+              formattedValue = `${formattedValue} ${field.unit}`;
+            }
+
+            return (
+              <div key={key}>
+                <dt className="text-xs text-ink-soft">{label}</dt>
+                <dd className="font-medium">{formattedValue}</dd>
+              </div>
+            );
+          })}
         </dl>
       )}
 

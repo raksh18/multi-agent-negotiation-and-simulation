@@ -63,8 +63,16 @@ export function useNegotiation(sessionId: string) {
       });
     };
 
-    ws.onerror = () =>
-      setState((s) => (s.runState === 'finished' ? s : { ...s, runState: 'error', error: 'Could not connect to the negotiation server.' }));
+    
+    ws.onerror = () => {
+      if (!finished) {
+        setState((s) =>
+          s.runState === 'finished' || s.runState === 'error'
+            ? s
+            : { ...s, runState: 'error', error: 'Could not connect to the negotiation server.' }
+        );
+      }
+    };
     ws.onclose = () => {
       if (!finished) setState((s) => (s.runState === 'finished' || s.runState === 'error' ? s : { ...s, runState: 'error', error: 'Connection to the server was lost.' }));
     };

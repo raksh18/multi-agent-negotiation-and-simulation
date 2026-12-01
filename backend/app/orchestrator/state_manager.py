@@ -1,7 +1,10 @@
+import os
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 from threading import RLock
 from uuid import uuid4
+
 
 
 class StateManager:
@@ -15,6 +18,31 @@ class StateManager:
         self.negotiations: dict[str, dict] = {}
         self._registry_lock = RLock()
         self._session_locks: dict[str, RLock] = {}
+
+    def _save_state(self, state: dict) -> None:
+        if os.getenv("APP_ENV", "development").lower() == "test":
+            return
+
+        from app.database.persistence import save_negotiation
+
+        save_negotiation(deepcopy(state))
+
+    def load_saved_negotiations(self) -> None:
+        if os.getenv("APP_ENV", "development").lower() == "test":
+            return
+
+        from app.database.persistence import load_negotiations
+
+        saved_states = load_negotiations()
+
+        with self._registry_lock:
+            for state in saved_states:
+                negotiation_id = state["negotiation_id"]
+
+                self.negotiations[negotiation_id] = state
+                self._session_locks[negotiation_id] = RLock()
+
+        print(f"Restored {len(saved_states)} negotiations from Supabase.")
 
     def create_negotiation(
         self,
@@ -45,12 +73,15 @@ class StateManager:
             "current_offer": None,
             "current_offer_agent_id": None,
             "history": [],
+            "agent_activity_status": "waiting",
+            "agent_activity_id": None,
             "created_at": datetime.now(timezone.utc).isoformat(),
             **metadata,
         }
         with self._registry_lock:
             self.negotiations[negotiation_id] = state
             self._session_locks[negotiation_id] = RLock()
+        self._save_state(state)
         return state
 
     def get_negotiation(self, negotiation_id: str):

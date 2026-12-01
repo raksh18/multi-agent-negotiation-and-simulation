@@ -3,6 +3,7 @@ import ScenarioSelect from './pages/ScenarioSelect';
 import Configure from './pages/Configure';
 import Arena from './pages/Arena';
 import Outcome from './pages/Outcome';
+import VendorPricing from './pages/VendorPricing';
 
 export default function App() {
   return (
@@ -18,6 +19,7 @@ export default function App() {
           <Route path="/" element={<ScenarioSelect />} />
           <Route path="/configure/:scenarioId" element={<Configure />} />
           <Route path="/arena/:sessionId" element={<Arena />} />
+          <Route path="/vendor-pricing/:pricingSessionId" element={<VendorPricing />} />
           <Route path="/outcome/:sessionId" element={<Outcome />} />
           <Route path="*" element={<p>Page not found. <Link className="text-teal underline" to="/">Back to scenarios</Link></p>} />
         </Routes>

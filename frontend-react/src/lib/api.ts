@@ -1,5 +1,5 @@
 import { LOCAL_SCENARIOS } from '../data/scenarios';
-import type { CreateSessionRequest, OutcomeReport, Scenario, Session, Turn } from '../types';
+import type { CreateSessionRequest, OutcomeReport, Scenario, Session, Turn, VendorPricingStartRequest, VendorPricingSession } from '../types';
 
 const API = (import.meta.env.VITE_API_URL as string | undefined) ?? '';
 
@@ -25,6 +25,10 @@ export const api = {
   getScenario: (id: string) => request<Scenario>(`/api/scenarios/${id}`),
   createSession: (body: CreateSessionRequest) =>
     request<{ session_id: string }>('/api/negotiations', { method: 'POST', body: JSON.stringify(body) }),
+  startVendorPricing: (body: VendorPricingStartRequest) =>
+    request<VendorPricingSession>('/api/vendor-pricing/start', { method: 'POST', body: JSON.stringify(body) }),
+  getVendorPricingSession: (id: string) =>
+    request<VendorPricingSession>(`/api/vendor-pricing/${id}`),
   getSession: (id: string) => request<Session>(`/api/negotiations/${id}`),
   getTranscript: (id: string) => request<Turn[]>(`/api/negotiations/${id}/transcript`),
   getReport: (id: string) => request<OutcomeReport>(`/api/negotiations/${id}/report`),

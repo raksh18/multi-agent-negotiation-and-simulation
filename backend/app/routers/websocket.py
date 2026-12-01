@@ -64,9 +64,15 @@ def _ai_context(state: dict, agent: dict, evaluation: dict | None = None) -> dic
         "scenario_id": state.get("scenario_id"),
         "scenario": state["scenario"],
         "parameters": state.get("parameters", {}),
+        "offer_fields": state.get("offer_fields", []),
         "mode": "simulation" if state["mode"] == "sim" else "practice",
+        # A participant receives its own full persona/constraints, but only public
+        # identities of the other participants. This prevents cross-agent strategy leakage.
         "agent": agent,
-        "agents": state["agents"],
+        "agents": [
+            {key: participant.get(key) for key in ("id", "name", "role", "type", "is_human")}
+            for participant in state["agents"]
+        ],
         "current_round": state["current_round"],
         "max_rounds": state["max_rounds"],
         "current_offer": state.get("current_offer"),
@@ -81,7 +87,10 @@ async def _call_provider(method, context):
     return await result if inspect.isawaitable(result) else result
 
 
-def _validate_ai_turn(result: Any) -> dict[str, Any]:
+def _validate_ai_turn(
+    result: Any,
+    offer_fields: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     if not isinstance(result, dict):
         raise ValueError("Reasoning agent must return an object")
     action = result.get("action")
@@ -92,6 +101,37 @@ def _validate_ai_turn(result: Any) -> dict[str, Any]:
         raise ValueError("Reasoning agent must return an offer object for offer actions")
     if offer is not None and not isinstance(offer, dict):
         raise ValueError("Reasoning agent offer must be an object")
+    if action in {"offer", "counter", "counteroffer"} and offer_fields:
+        expected_fields = {
+            field["key"]: field.get("type", "text")
+            for field in offer_fields
+            if isinstance(field, dict) and "key" in field
+        }
+
+        missing_fields = set(expected_fields) - set(offer)
+        unknown_fields = set(offer) - set(expected_fields)
+
+        if missing_fields:
+            raise ValueError(
+                f"AI offer is missing required fields: {', '.join(sorted(missing_fields))}"
+            )
+
+        if unknown_fields:
+            raise ValueError(
+                f"AI offer contains unknown fields: {', '.join(sorted(unknown_fields))}"
+            )
+
+        for key, field_type in expected_fields.items():
+            value = offer[key]
+
+            if field_type == "number" and (
+                isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+            ):
+                raise ValueError(f"AI offer field '{key}' must be numeric")
+
+            if field_type == "text" and not isinstance(value, str):
+                raise ValueError(f"AI offer field '{key}' must be text")
     return {
         "action": "counter" if action == "counteroffer" else action,
         "offer": offer,
@@ -203,6 +243,7 @@ async def negotiation_socket(websocket: WebSocket, negotiation_id: str):
                 if current is None:
                     break
                 if current["type"] == "human":
+                    orchestrator.set_agent_activity(negotiation_id, "waiting", current["id"])
                     if not await _send(websocket, {"type": "awaiting_human", "agent_id": current["id"]}):
                         return
                     while True:
@@ -228,8 +269,10 @@ async def negotiation_socket(websocket: WebSocket, negotiation_id: str):
                                 return
                     await _emit_turn_and_metrics(websocket, result)
                 else:
+                    orchestrator.set_agent_activity(negotiation_id, "thinking", current["id"])
                     reasoning_agent = get_reasoning_agent()
                     if reasoning_agent is None:
+                        orchestrator.set_agent_activity(negotiation_id, "error", current["id"])
                         await _send(websocket, {
                             "type": "error",
                             "message": "LLM Reasoning Agent is not configured; no AI response was generated.",
@@ -241,6 +284,7 @@ async def negotiation_socket(websocket: WebSocket, negotiation_id: str):
                     if state.get("current_offer") is not None and state.get("current_offer_agent_id") != current["id"]:
                         evaluator = get_evaluation_agent()
                         if evaluator is None:
+                            orchestrator.set_agent_activity(negotiation_id, "error", current["id"])
                             await _send(websocket, {
                                 "type": "error",
                                 "message": "Offer Evaluation Agent is not configured; no AI response was generated.",
@@ -255,6 +299,7 @@ async def negotiation_socket(websocket: WebSocket, negotiation_id: str):
                                 raise ValueError("Offer Evaluation Agent must return an object")
                             if evaluation_context.get("decision") not in {"accept", "reject", "counter", "counteroffer"}:
                                 raise ValueError("Offer Evaluation Agent must return decision accept, reject, or counter")
+                            
                             report_evaluation = _validated_report_evaluation(
                                 evaluation_context,
                                 {agent["id"] for agent in state["agents"]},
@@ -262,6 +307,7 @@ async def negotiation_socket(websocket: WebSocket, negotiation_id: str):
                             if report_evaluation is not None:
                                 orchestrator.store_evaluation(negotiation_id, report_evaluation)
                         except Exception:
+                            orchestrator.set_agent_activity(negotiation_id, "error", current["id"])
                             logger.exception("Offer Evaluation Agent failed for negotiation %s", negotiation_id)
                             await _send(websocket, {"type": "error", "message": "Offer Evaluation Agent failed; no evaluation was fabricated."})
                             return
@@ -270,12 +316,19 @@ async def negotiation_socket(websocket: WebSocket, negotiation_id: str):
                             reasoning_agent.generate_turn,
                             _ai_context(state, current, evaluation_context),
                         )
-                        ai_turn = _validate_ai_turn(raw_turn)
+
+                        
+                        ai_turn = _validate_ai_turn(
+                            raw_turn,
+                            offer_fields=state.get("offer_fields", []),
+                        )
                         if evaluation_context is not None:
                             decision = evaluation_context["decision"]
                             decision = "counter" if decision == "counteroffer" else decision
                             if ai_turn["action"] != decision:
-                                raise ValueError("Reasoning Agent action conflicts with the Offer Evaluation Agent decision")
+                                raise ValueError(
+                                    "Reasoning Agent action conflicts with the Offer Evaluation Agent decision"
+                                )
                         result = orchestrator.record_action(
                             negotiation_id=negotiation_id,
                             agent_id=current["id"],
@@ -286,6 +339,7 @@ async def negotiation_socket(websocket: WebSocket, negotiation_id: str):
                             stance=ai_turn["stance"],
                         )
                     except Exception as exc:
+                        orchestrator.set_agent_activity(negotiation_id, "error", current["id"])
                         logger.exception("AI turn failed for negotiation %s", negotiation_id)
                         await _send(websocket, {"type": "error", "message": f"AI turn failed: {exc}"})
                         return
@@ -293,6 +347,10 @@ async def negotiation_socket(websocket: WebSocket, negotiation_id: str):
 
                 state = orchestrator.get_negotiation(negotiation_id)
                 await _terminal_events(websocket, state)
+
+                final_state = orchestrator.get_negotiation(negotiation_id)
+                if final_state["status"] != "active":
+                    orchestrator.set_agent_activity(negotiation_id, "completed", None)
     except WebSocketDisconnect:
         logger.info("WebSocket disconnected for negotiation %s", negotiation_id)
     except Exception:
