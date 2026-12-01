@@ -63,7 +63,7 @@ export function useNegotiation(sessionId: string) {
       });
     };
 
-
+    
     ws.onerror = () => {
       if (!finished) {
         setState((s) =>

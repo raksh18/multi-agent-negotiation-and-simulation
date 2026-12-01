@@ -120,6 +120,7 @@ class OrchestratorAgent:
                 unknown = set(offer) - set(fields)
                 if unknown:
                     raise AgentTurnError(f"Unknown offer fields: {', '.join(sorted(unknown))}")
+                
                 for key, value in offer.items():
                     field_type = fields[key]["type"]
                     if field_type == "number" and (
@@ -161,12 +162,32 @@ class OrchestratorAgent:
                 self.turn_manager.advance_turn(state)
             if client_action_id:
                 processed_ids.append(client_action_id)
+            self.state_manager._save_state(state)
             return {"event": deepcopy(event), "state": deepcopy(state)}
 
+
+    def set_agent_activity(
+        self,
+        negotiation_id: str,
+        activity_status: str,
+        agent_id: str | None = None,
+    ):
+        state = self._state(negotiation_id)
+
+        with self.state_manager.mutation_lock(negotiation_id):
+            state["agent_activity_status"] = activity_status
+            state["agent_activity_id"] = agent_id
+            self.state_manager._save_state(state)
+
+            return {
+                "agent_activity_status": state["agent_activity_status"],
+                "agent_activity_id": state["agent_activity_id"],
+            }
     def store_evaluation(self, negotiation_id: str, evaluation: dict):
         state = self._state(negotiation_id)
         with self.state_manager.mutation_lock(negotiation_id):
             state["evaluation"] = deepcopy(evaluation)
+            self.state_manager._save_state(state)
             return deepcopy(state["evaluation"])
 
     def get_negotiation(self, negotiation_id: str):

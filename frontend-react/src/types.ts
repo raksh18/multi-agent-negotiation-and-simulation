@@ -67,8 +67,15 @@ export interface Session {
   mode: Mode;
   user_agent_id: string | null;
   max_rounds: number;
+  pricing_session_id?: string | null;
+  vendor_id?: string | null;
+  vendor_name?: string | null;
+  negotiation_visibility?: 'private' | null;
   agents: AgentConfig[];
   offer_fields: OfferField[];
+  parameters: Record<string, string | number>;
+  status?: string;
+  current_round?: number;
 }
 
 export interface Turn {

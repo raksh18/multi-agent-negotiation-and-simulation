@@ -28,7 +28,7 @@ def configure_agents(
 
 def get_reasoning_agent() -> ReasoningAgent | None:
     with _lock:
-        return _reasoning_agent
+        return _reasoning_agent 
 
 
 def get_evaluation_agent() -> OfferEvaluationAgent | None:

@@ -9,6 +9,33 @@ from app.services.scenario_service import get_scenario_by_id
 _registry_lock = RLock()
 _pricing_sessions: dict[str, dict] = {}
 
+def _save_pricing_session(record: dict) -> None:
+    import os
+
+    if os.getenv("APP_ENV", "development").lower() == "test":
+        return
+
+    from app.database.persistence import save_vendor_pricing_session
+
+    save_vendor_pricing_session(deepcopy(record))
+
+def load_saved_vendor_pricing_sessions() -> None:
+    import os
+
+    if os.getenv("APP_ENV", "development").lower() == "test":
+        return
+
+    from app.database.persistence import load_vendor_pricing_sessions
+
+    saved_sessions = load_vendor_pricing_sessions()
+
+    with _registry_lock:
+        for record in saved_sessions:
+            pricing_session_id = record["pricing_session_id"]
+            _pricing_sessions[pricing_session_id] = record
+
+    print(f"Restored {len(saved_sessions)} vendor pricing sessions from Supabase.")
+
 VENDOR_PROFILES = [
     {
         "suffix": "Value Supplier", "strategy": "value-focused", "personality": "collaborative",
@@ -92,6 +119,8 @@ def start_vendor_pricing(data) -> dict:
     }
     with _registry_lock:
         _pricing_sessions[pricing_session_id] = deepcopy(record)
+    _save_pricing_session(record)
+
     return deepcopy(record)
 
 
@@ -125,4 +154,6 @@ def get_vendor_pricing_session(pricing_session_id: str) -> dict | None:
             vendor["final_quote"] = (
                 deepcopy(vendor_offers[-1]) if vendor_offers else None
             )
+
+    _save_pricing_session(snapshot)
     return snapshot

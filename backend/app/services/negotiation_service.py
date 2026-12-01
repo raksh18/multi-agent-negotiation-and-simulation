@@ -92,6 +92,10 @@ def get_frontend_session(negotiation_id: str):
         "mode": "simulation" if state["mode"] == "sim" else "practice",
         "user_agent_id": state.get("user_agent_id"),
         "max_rounds": state["max_rounds"],
+        "status": state["status"],
+        "current_round": state["current_round"],
+        "agent_activity_status": state.get("agent_activity_status", "waiting"),
+        "agent_activity_id": state.get("agent_activity_id"),
         "agents": [
             {key: agent.get(key, default) for key, default in (
                 ("id", ""), ("name", ""), ("role", ""), ("goals", []),
@@ -100,6 +104,11 @@ def get_frontend_session(negotiation_id: str):
             for agent in state["agents"]
         ],
         "offer_fields": state["offer_fields"],
+        "parameters": deepcopy(state.get("parameters", {})),
+        "pricing_session_id": state.get("pricing_session_id"),
+        "vendor_id": state.get("vendor_id"),
+        "vendor_name": state.get("vendor_name"),
+        "negotiation_visibility": state.get("negotiation_visibility"),
     }
 
 
