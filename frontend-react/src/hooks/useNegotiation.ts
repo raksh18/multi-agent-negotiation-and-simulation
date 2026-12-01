@@ -66,7 +66,19 @@ export function useNegotiation(sessionId: string) {
     ws.onerror = () =>
       setState((s) => (s.runState === 'finished' ? s : { ...s, runState: 'error', error: 'Could not connect to the negotiation server.' }));
     ws.onclose = () => {
-      if (!finished) setState((s) => (s.runState === 'finished' || s.runState === 'error' ? s : { ...s, runState: 'error', error: 'Connection to the server was lost.' }));
+      if (!finished) {
+        setState((s) => {
+          if (s.runState === 'finished' || s.runState === 'error') {
+            return s;
+          }
+
+          return {
+            ...s,
+            runState: 'error',
+            error: 'Connection to the server was lost.',
+          };
+        });
+      }
     };
 
     return () => { ws.onclose = null; ws.onerror = null; ws.close(); };
