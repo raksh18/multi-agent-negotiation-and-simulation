@@ -32,9 +32,18 @@ export const api = {
 
 export function wsUrl(sessionId: string): string {
   const custom = import.meta.env.VITE_WS_URL as string | undefined;
-  if (custom) return `${custom}/ws/negotiations/${sessionId}`;
-  const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
-  return `${proto}://${window.location.host}/ws/negotiations/${sessionId}`;
+
+  if (custom) {
+    return `${custom.replace(/\/$/, '')}/ws/negotiations/${sessionId}`;
+  }
+
+  const apiUrl = (import.meta.env.VITE_API_URL as string | undefined)
+    || 'http://localhost:8000';
+
+  const url = new URL(apiUrl);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+
+  return `${url.origin}/ws/negotiations/${sessionId}`;
 }
 
 /** Scenarios from the backend; falls back to the built-in templates if the backend is unreachable. */
