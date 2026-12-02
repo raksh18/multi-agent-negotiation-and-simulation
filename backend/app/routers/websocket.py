@@ -20,6 +20,7 @@ from app.schemas.negotiation import (
     ClientStartEvent,
     HumanTurnEvent,
 )
+from app.schemas.vendor_pricing import validate_vendor_pricing_offer
 from app.services.negotiation_service import (
     _turn_from_event,
     orchestrator,
@@ -455,6 +456,15 @@ async def _run_ai_turn(
 
     ai_turn = _validate_ai_turn(raw_turn)
 
+    if (
+        state.get("scenario_id") == "vendor-pricing"
+        and ai_turn["action"] in {"offer", "counter"}
+    ):
+        validate_vendor_pricing_offer(
+            ai_turn["offer"],
+            state.get("parameters", {}).get("quantity"),
+        )
+
     if evaluation_context is not None:
 
         decision = evaluation_context["decision"]
@@ -659,6 +669,14 @@ async def negotiation_socket(
 
                         try:
 
+                            if (
+                                state.get("scenario_id") == "vendor-pricing"
+                                and human_event.action in {"offer", "counter", "counteroffer"}
+                            ):
+                                validate_vendor_pricing_offer(
+                                    human_event.offer,
+                                    state.get("parameters", {}).get("quantity"),
+                                )
                             result = orchestrator.record_action(
                                 negotiation_id=negotiation_id,
                                 agent_id=current["id"],
@@ -672,7 +690,7 @@ async def negotiation_socket(
 
                             break
 
-                        except AgentTurnError as exc:
+                        except (AgentTurnError, ValueError) as exc:
 
                             if not await _send(
                                 websocket,

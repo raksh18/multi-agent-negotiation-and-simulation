@@ -11,6 +11,7 @@ export const LOCAL_SCENARIOS: Scenario[] = [
     default_max_rounds: 8,
     parameters: [
       { key: 'product', label: 'Product or service being purchased', type: 'text', required: true, placeholder: 'e.g. 500 business laptops' },
+      { key: 'quantity', label: 'Required quantity', type: 'number', required: true, placeholder: 'e.g. 50' },
       { key: 'context', label: 'Additional context', type: 'textarea', required: false, placeholder: 'Anything the agents should know, e.g. contract length or existing relationship' },
     ],
     offer_fields: [

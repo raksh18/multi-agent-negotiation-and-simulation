@@ -34,12 +34,21 @@ def start_body(mode="simulation", user_agent_id=None, max_rounds=3):
         "mode": mode,
         "user_agent_id": user_agent_id,
         "max_rounds": max_rounds,
-        "parameters": {"product": "laptops"},
+        "parameters": {"product": "laptops", "quantity": 10},
         "agents": [
             {"id": "buyer", "name": "Buyer", "goals": ["Price"], "personality": "collaborative"},
             {"id": "vendor", "name": "Vendor", "goals": ["Margin"], "personality": "aggressive"},
         ],
     }
+
+
+TEST_VENDOR_OFFER = {
+    "unit_price": 100,
+    "quantity": 10,
+    "delivery_days": 10,
+    "payment_terms_days": 30,
+    "warranty_months": 12,
+}
 
 
 def create_session(client, **updates):
@@ -118,13 +127,13 @@ def test_wrong_agent_and_accept_without_offer_are_rejected():
 
 def test_offer_counter_accept_agreement_report_and_transcript(client):
     session_id = create_session(client)
-    offer = {"unit_price": 100, "quantity": 10}
+    offer = TEST_VENDOR_OFFER.copy()
     first = client.post(f"/api/negotiations/{session_id}/turn", json={
         "agent_id": "buyer", "action": "offer", "offer": offer, "message": "Initial proposal"
     })
     assert first.status_code == 200
     counter = client.post(f"/api/negotiations/{session_id}/turn", json={
-        "agent_id": "vendor", "action": "counter", "offer": {"unit_price": 110}, "message": "Counter"
+        "agent_id": "vendor", "action": "counter", "offer": {**TEST_VENDOR_OFFER, "unit_price": 110}, "message": "Counter"
     })
     assert counter.status_code == 200
     accepted = client.post(f"/api/negotiations/{session_id}/turn", json={
@@ -134,16 +143,16 @@ def test_offer_counter_accept_agreement_report_and_transcript(client):
     transcript = client.get(f"/api/negotiations/{session_id}/transcript").json()
     assert [turn["action"] for turn in transcript] == ["offer", "counter", "accept"]
     assert transcript[0]["agent_id"] == "buyer"
-    assert client.get(f"/api/negotiations/{session_id}/report").json()["terms"] == {"unit_price": 110}
+    assert client.get(f"/api/negotiations/{session_id}/report").json()["terms"] == {**TEST_VENDOR_OFFER, "unit_price": 110}
     assert client.post(f"/api/negotiations/{session_id}/turn", json={
-        "agent_id": "vendor", "action": "offer", "offer": {"unit_price": 90}
+        "agent_id": "vendor", "action": "offer", "offer": {**TEST_VENDOR_OFFER, "unit_price": 90}
     }).status_code == 400
 
 
 def test_rejection_and_round_limit_are_distinct_non_agreement_outcomes(client):
     rejected_id = create_session(client)
     client.post(f"/api/negotiations/{rejected_id}/turn", json={
-        "agent_id": "buyer", "action": "offer", "offer": {"unit_price": 100}
+        "agent_id": "buyer", "action": "offer", "offer": TEST_VENDOR_OFFER.copy()
     })
     reject = client.post(f"/api/negotiations/{rejected_id}/turn", json={
         "agent_id": "vendor", "action": "reject", "message": "No"
@@ -157,7 +166,7 @@ def test_rejection_and_round_limit_are_distinct_non_agreement_outcomes(client):
     deadlock_id = create_session(client, max_rounds=1)
     for agent_id in ("buyer", "vendor"):
         response = client.post(f"/api/negotiations/{deadlock_id}/turn", json={
-            "agent_id": agent_id, "action": "offer", "offer": {"unit_price": 100}
+            "agent_id": agent_id, "action": "offer", "offer": TEST_VENDOR_OFFER.copy()
         })
         assert response.status_code == 200
     deadlock_report = client.get(f"/api/negotiations/{deadlock_id}/report").json()
@@ -199,7 +208,7 @@ def test_websocket_practice_human_turn_and_disconnect_recovery(client):
         assert socket.receive_json() == {"type": "awaiting_human", "agent_id": "buyer"}
         socket.send_json({
             "type": "human_turn", "client_action_id": "human-1", "action": "offer",
-            "message": "Offer", "offer": {"unit_price": 100},
+            "message": "Offer", "offer": TEST_VENDOR_OFFER.copy(),
         })
         assert socket.receive_json()["type"] == "turn"
         assert socket.receive_json()["type"] == "metrics"
@@ -219,7 +228,7 @@ def test_websocket_disconnect_preserves_state_and_reconnect_replays_history(clie
         assert socket.receive_json()["type"] == "awaiting_human"
         socket.send_json({
             "type": "human_turn", "client_action_id": "reconnect-1", "action": "offer",
-            "message": "Saved before disconnect", "offer": {"unit_price": 125},
+            "message": "Saved before disconnect", "offer": {**TEST_VENDOR_OFFER, "unit_price": 125},
         })
         socket.receive_json()  # turn
         socket.receive_json()  # metrics
@@ -253,7 +262,7 @@ def test_websocket_simulation_uses_injected_reasoning_agent(client):
     class StubReasoner:
         async def generate_turn(self, context):
             if context["agent"]["id"] == "buyer":
-                return {"action": "offer", "offer": {"unit_price": 100}, "message": "Test proposal"}
+                return {"action": "offer", "offer": TEST_VENDOR_OFFER.copy(), "message": "Test proposal"}
             return {"action": "accept", "offer": None, "message": "Test acceptance"}
 
     class StubEvaluator:
@@ -278,7 +287,7 @@ def test_websocket_simulation_uses_injected_reasoning_agent(client):
 def test_ai_turn_waits_for_evaluator_instead_of_inventing_decision(client):
     class StubReasoner:
         async def generate_turn(self, context):
-            return {"action": "offer", "offer": {"unit_price": 100}, "message": "Test proposal"}
+            return {"action": "offer", "offer": TEST_VENDOR_OFFER.copy(), "message": "Test proposal"}
 
     configure_agents(reasoning_agent=StubReasoner())
     session_id = create_session(client)
@@ -298,11 +307,11 @@ def test_evaluator_data_is_used_without_fabricating_report_metrics(client):
         async def generate_turn(self, context):
             if context["agent"]["id"] == "vendor":
                 return {"action": "accept", "message": "Test acceptance"}
-            return {"action": "offer", "offer": {"unit_price": 100}, "message": "Test proposal"}
+            return {"action": "offer", "offer": TEST_VENDOR_OFFER.copy(), "message": "Test proposal"}
 
     class StubEvaluator:
         async def evaluate_offer(self, context):
-            assert context["current_offer"] == {"unit_price": 100}
+            assert context["current_offer"] == TEST_VENDOR_OFFER
             return {
                 "decision": "accept",
                 "agents": {

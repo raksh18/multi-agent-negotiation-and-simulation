@@ -67,6 +67,14 @@ export interface Session {
   mode: Mode;
   user_agent_id: string | null;
   max_rounds: number;
+  current_round?: number;
+  status?: string;
+  parameters?: Record<string, string | number>;
+  pricing_session_id?: string | null;
+  vendor_id?: string | null;
+  vendor_name?: string | null;
+  vendor_strategy?: string | null;
+  negotiation_visibility?: 'private' | null;
   agents: AgentConfig[];
   offer_fields: OfferField[];
 }
@@ -132,3 +140,38 @@ export type ServerEvent =
 export type ClientEvent =
   | { type: 'start' }
   | { type: 'human_turn'; action: Action; message: string; offer: Offer | null };
+
+export interface VendorPricingStartRequest {
+  number_of_vendors: number;
+  product: string;
+  quantity: number;
+  context: string;
+  currency: string;
+  max_rounds: number;
+  vendor_names?: string[];
+}
+
+export interface VendorPricingVendorSession {
+  vendor_id: string;
+  vendor_name: string;
+  strategy: string;
+  session_id: string;
+  status: string;
+  current_round: number;
+  max_rounds: number;
+  final_quote: Offer | null;
+  latest_quote: Offer | null;
+}
+
+export interface VendorPricingSession {
+  pricing_session_id: string;
+  scenario_id: 'vendor-pricing';
+  product: string;
+  quantity: number;
+  context: string;
+  currency: string;
+  max_rounds: number;
+  number_of_vendors: number;
+  negotiation_visibility: 'private';
+  vendors: VendorPricingVendorSession[];
+}

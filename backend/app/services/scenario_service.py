@@ -15,6 +15,13 @@ SCENARIOS = [
                 "placeholder": "e.g. 500 business laptops"
             },
             {
+                "key": "quantity",
+                "label": "Required quantity",
+                "type": "number",
+                "required": True,
+                "placeholder": "e.g. 50"
+            },
+            {
                 "key": "context",
                 "label": "Additional context",
                 "type": "textarea",

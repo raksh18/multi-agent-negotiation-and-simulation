@@ -4,6 +4,7 @@ from typing import Any
 
 from app.orchestrator.agent import OrchestratorAgent
 from app.schemas.negotiation import AgentActionRequest
+from app.schemas.vendor_pricing import validate_vendor_pricing_offer
 from app.services.scenario_service import get_scenario_by_id
 
 
@@ -90,8 +91,16 @@ def get_frontend_session(negotiation_id: str):
         "scenario_id": state["scenario_id"],
         "scenario_name": state["scenario_name"],
         "mode": "simulation" if state["mode"] == "sim" else "practice",
-        "user_agent_id": state["user_agent_id"],
+        "user_agent_id": state.get("user_agent_id"),
         "max_rounds": state["max_rounds"],
+        "status": state["status"],
+        "current_round": state["current_round"],
+        "parameters": deepcopy(state.get("parameters", {})),
+        "pricing_session_id": state.get("pricing_session_id"),
+        "vendor_id": state.get("vendor_id"),
+        "vendor_name": state.get("vendor_name"),
+        "vendor_strategy": state.get("vendor_strategy"),
+        "negotiation_visibility": state.get("negotiation_visibility"),
         "agents": [
             {key: agent.get(key, default) for key, default in (
                 ("id", ""), ("name", ""), ("role", ""), ("goals", []),
@@ -172,6 +181,12 @@ def get_frontend_report(negotiation_id: str):
 
 
 def submit_action(negotiation_id: str, data: AgentActionRequest):
+    state = orchestrator.get_negotiation(negotiation_id)
+    if (
+        state.get("scenario_id") == "vendor-pricing"
+        and data.action in {"offer", "counter", "counteroffer"}
+    ):
+        validate_vendor_pricing_offer(data.offer, state.get("parameters", {}).get("quantity"))
     return orchestrator.record_action(
         negotiation_id=negotiation_id,
         agent_id=data.agent_id,
