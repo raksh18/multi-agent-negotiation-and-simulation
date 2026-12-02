@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import logging
 import math
+from functools import lru_cache
 from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -19,6 +20,7 @@ from app.schemas.negotiation import (
     ClientStartEvent,
     HumanTurnEvent,
 )
+from app.schemas.vendor_pricing import validate_vendor_pricing_offer
 from app.services.negotiation_service import (
     _turn_from_event,
     orchestrator,
@@ -33,6 +35,19 @@ router = APIRouter(
 logger = logging.getLogger(__name__)
 
 _session_drivers: dict[str, asyncio.Lock] = {}
+
+@lru_cache(maxsize=1)
+def _get_job_offer_agents():
+    from app.job_offer.agent_adapter import JobOfferReasoningAdapter
+    from app.job_offer.evaluation_agent import JobOfferEvaluationAgent
+
+    return JobOfferReasoningAdapter(), JobOfferEvaluationAgent()
+
+
+def _get_ai_agents(state: dict):
+    if state.get("scenario_id") == "job-offer":
+        return _get_job_offer_agents()
+    return get_reasoning_agent(), get_evaluation_agent()
 
 
 def _driver_lock(negotiation_id: str) -> asyncio.Lock:
@@ -371,9 +386,10 @@ async def _run_ai_turn(
     negotiation_id: str,
     current: dict,
     state: dict,
+    agents: tuple | None = None,
 ):
 
-    reasoning_agent = get_reasoning_agent()
+    reasoning_agent, evaluator = agents or _get_ai_agents(state)
 
     if reasoning_agent is None:
         raise RuntimeError(
@@ -387,8 +403,6 @@ async def _run_ai_turn(
         and state.get("current_offer_agent_id")
         != current["id"]
     ):
-
-        evaluator = get_evaluation_agent()
 
         if evaluator is None:
             raise RuntimeError(
@@ -441,6 +455,15 @@ async def _run_ai_turn(
     )
 
     ai_turn = _validate_ai_turn(raw_turn)
+
+    if (
+        state.get("scenario_id") == "vendor-pricing"
+        and ai_turn["action"] in {"offer", "counter"}
+    ):
+        validate_vendor_pricing_offer(
+            ai_turn["offer"],
+            state.get("parameters", {}).get("quantity"),
+        )
 
     if evaluation_context is not None:
 
@@ -646,6 +669,14 @@ async def negotiation_socket(
 
                         try:
 
+                            if (
+                                state.get("scenario_id") == "vendor-pricing"
+                                and human_event.action in {"offer", "counter", "counteroffer"}
+                            ):
+                                validate_vendor_pricing_offer(
+                                    human_event.offer,
+                                    state.get("parameters", {}).get("quantity"),
+                                )
                             result = orchestrator.record_action(
                                 negotiation_id=negotiation_id,
                                 agent_id=current["id"],
@@ -659,7 +690,7 @@ async def negotiation_socket(
 
                             break
 
-                        except AgentTurnError as exc:
+                        except (AgentTurnError, ValueError) as exc:
 
                             if not await _send(
                                 websocket,
@@ -682,6 +713,31 @@ async def negotiation_socket(
 
                 else:
 
+                    try:
+                        ai_agents = _get_ai_agents(state)
+                        if ai_agents[0] is None:
+                            raise RuntimeError(
+                                "LLM Reasoning Agent is not configured."
+                            )
+                        if (
+                            state.get("current_offer") is not None
+                            and state.get("current_offer_agent_id")
+                            != current["id"]
+                            and ai_agents[1] is None
+                        ):
+                            raise RuntimeError(
+                                "Offer Evaluation Agent is not configured."
+                            )
+                    except Exception as exc:
+                        await _send(
+                            websocket,
+                            {
+                                "type": "error",
+                                "message": f"AI turn failed: {exc}",
+                            },
+                        )
+                        return
+
                     if not await _send(
                         websocket,
                         {
@@ -697,6 +753,7 @@ async def negotiation_socket(
                             negotiation_id,
                             current,
                             state,
+                            agents=ai_agents,
                         )
 
                     except Exception as exc:

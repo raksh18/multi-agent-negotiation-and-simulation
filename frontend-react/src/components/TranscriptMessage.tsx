@@ -1,12 +1,12 @@
 import { useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
-import type { Turn } from '../types';
+import type { OfferField, Turn } from '../types';
 import { formatValue, humanize } from '../lib/utils';
 import StanceBadge from './StanceBadge';
 
-interface Props { turn: Turn; color: string; isYou: boolean }
+interface Props { turn: Turn; color: string; isYou: boolean; offerFields?: OfferField[]; currency?: string }
 
-export default function TranscriptMessage({ turn, color, isYou }: Props) {
+export default function TranscriptMessage({ turn, color, isYou, offerFields = [], currency }: Props) {
   const [open, setOpen] = useState(false);
   return (
     <article className="card p-4" style={{ borderLeft: `4px solid ${color}` }}>
@@ -22,8 +22,11 @@ export default function TranscriptMessage({ turn, color, isYou }: Props) {
         <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1 rounded-md bg-paper p-3 text-sm sm:grid-cols-3">
           {Object.entries(turn.offer).map(([k, v]) => (
             <div key={k}>
-              <dt className="text-xs text-ink-soft">{humanize(k)}</dt>
-              <dd className="font-medium">{formatValue(v)}</dd>
+              <dt className="text-xs text-ink-soft">{offerFields.find((field) => field.key === k)?.label ?? humanize(k)}</dt>
+              <dd className="font-medium">
+                {k === 'unit_price' && currency ? `${currency} ` : ''}{formatValue(v)}
+                {offerFields.find((field) => field.key === k)?.unit ? ` ${offerFields.find((field) => field.key === k)?.unit}` : ''}
+              </dd>
             </div>
           ))}
         </dl>

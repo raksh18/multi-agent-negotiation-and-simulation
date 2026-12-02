@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.routers.scenarios import router as scenarios_router
 from app.routers.negotiation import router as negotiation_router
 from app.routers.websocket import router as websocket_router
+from app.routers.vendor_pricing import router as vendor_pricing_router
 
 from dotenv import load_dotenv
 load_dotenv()
@@ -37,6 +38,7 @@ def _register_agents():
 app.include_router(negotiation_router)
 app.include_router(scenarios_router)
 app.include_router(websocket_router)
+app.include_router(vendor_pricing_router)
 
 @app.get("/")
 def home():

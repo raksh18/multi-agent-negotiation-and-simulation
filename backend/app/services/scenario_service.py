@@ -15,6 +15,13 @@ SCENARIOS = [
                 "placeholder": "e.g. 500 business laptops"
             },
             {
+                "key": "quantity",
+                "label": "Required quantity",
+                "type": "number",
+                "required": True,
+                "placeholder": "e.g. 50"
+            },
+            {
                 "key": "context",
                 "label": "Additional context",
                 "type": "textarea",
@@ -76,24 +83,38 @@ SCENARIOS = [
             {"key": "remote_days", "label": "Remote days", "type": "number", "unit": "per week"},
             {"key": "vacation_days", "label": "Vacation", "type": "number", "unit": "days per year"}
         ],
-        "agents": [
-            {
-                "id": "candidate",
-                "name": "Candidate",
-                "role": "Job candidate",
-                "goals": ["Maximise total compensation", "Get flexible working arrangements", "Secure a clear growth path"],
-                "constraints": ["Has a competing offer to compare against", "Needs to answer before the offer expires"],
-                "personality": "collaborative"
-            },
-            {
-                "id": "employer",
-                "name": "Hiring Manager",
-                "role": "Employer",
-                "goals": ["Hire the candidate within budget", "Keep pay consistent with the existing team", "Close the role quickly"],
-                "constraints": ["Salary must stay inside the approved band", "Limited flexibility on bonus and equity"],
-                "personality": "risk-averse"
-            }
-        ]
+       "agents": [
+    {
+        "id": "employer",
+        "name": "Hiring Manager",
+        "role": "Employer",
+        "goals": [
+            "Hire the candidate within budget",
+            "Keep pay consistent with the existing team",
+            "Close the role quickly"
+        ],
+        "constraints": [
+            "Salary must stay inside the approved band",
+            "Limited flexibility on bonus and equity"
+        ],
+        "personality": "risk-averse"
+    },
+    {
+        "id": "candidate",
+        "name": "Candidate",
+        "role": "Job candidate",
+        "goals": [
+            "Maximise total compensation",
+            "Get flexible working arrangements",
+            "Secure a clear growth path"
+        ],
+        "constraints": [
+            "Has a competing offer to compare against",
+            "Needs to answer before the offer expires"
+        ],
+        "personality": "collaborative"
+    }
+]
     },
     {
         "id": "project-budget",

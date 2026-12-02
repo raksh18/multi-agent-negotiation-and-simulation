@@ -29,6 +29,8 @@ function ConfigForm({ scenario }: { scenario: Scenario }) {
   const [mode, setMode] = useState<Mode>('simulation');
   const [userAgentId, setUserAgentId] = useState<string | null>(null);
   const [maxRounds, setMaxRounds] = useState(scenario.default_max_rounds);
+  const [numberOfVendors, setNumberOfVendors] = useState(3);
+  const [currency, setCurrency] = useState('INR');
   const [params, setParams] = useState<Record<string, string>>({});
   const [agents, setAgents] = useState<AgentOverride[]>(
     scenario.agents.map((a) => ({ id: a.id, name: a.name, goals: a.goals, personality: a.personality })),
@@ -55,6 +57,22 @@ function ConfigForm({ scenario }: { scenario: Scenario }) {
         const raw = params[p.key]?.trim();
         if (raw) parameters[p.key] = p.type === 'number' ? Number(raw) : raw;
       }
+      if (scenario.id === 'vendor-pricing') {
+        const quantity = Number(parameters.quantity);
+        if (!Number.isSafeInteger(quantity) || quantity <= 0) {
+          throw new Error('Enter a valid positive whole-number quantity.');
+        }
+        const pricingSession = await api.startVendorPricing({
+          number_of_vendors: numberOfVendors,
+          product: String(parameters.product ?? ''),
+          quantity,
+          context: String(parameters.context ?? ''),
+          currency: currency.trim().toUpperCase(),
+          max_rounds: maxRounds,
+        });
+        navigate(`/vendor-pricing/${pricingSession.pricing_session_id}`);
+        return;
+      }
       const { session_id } = await api.createSession({
         scenario_id: scenario.id, mode, max_rounds: maxRounds, parameters, agents,
         user_agent_id: mode === 'practice' ? userAgentId : null,
@@ -74,7 +92,7 @@ function ConfigForm({ scenario }: { scenario: Scenario }) {
         <p className="mt-2 max-w-2xl text-ink-soft">{scenario.description}</p>
       </div>
 
-      <section>
+      {scenario.id !== 'vendor-pricing' && <section>
         <h2 className="mb-3 text-lg font-semibold">How do you want to run it?</h2>
         <div className="grid gap-3 sm:grid-cols-2">
           {([
@@ -88,7 +106,7 @@ function ConfigForm({ scenario }: { scenario: Scenario }) {
             </button>
           ))}
         </div>
-      </section>
+      </section>}
 
       {scenario.parameters.length > 0 && (
         <section>
@@ -111,7 +129,24 @@ function ConfigForm({ scenario }: { scenario: Scenario }) {
         </section>
       )}
 
-      <section>
+      {scenario.id === 'vendor-pricing' && (
+        <section className="card grid max-w-xl gap-4 p-4 sm:grid-cols-2">
+          <label className="text-sm font-medium">
+            Number of vendors
+            <select className="input mt-1" value={numberOfVendors} onChange={(e) => setNumberOfVendors(Number(e.target.value))}>
+              {Array.from({ length: 10 }, (_, index) => index + 1).map((count) => (
+                <option key={count} value={count}>{count}</option>
+              ))}
+            </select>
+          </label>
+          <label className="text-sm font-medium">
+            Currency code
+            <input className="input mt-1" value={currency} maxLength={3} onChange={(e) => setCurrency(e.target.value.toUpperCase())} />
+          </label>
+        </section>
+      )}
+
+      {scenario.id !== 'vendor-pricing' && <section>
         <h2 className="mb-3 text-lg font-semibold">Agents</h2>
         <div className="grid gap-4 lg:grid-cols-2">
           {scenario.agents.map((base, i) => {
@@ -163,7 +198,7 @@ function ConfigForm({ scenario }: { scenario: Scenario }) {
             );
           })}
         </div>
-      </section>
+      </section>}
 
       <section className="max-w-xs">
         <label className="text-sm font-medium">
@@ -175,7 +210,7 @@ function ConfigForm({ scenario }: { scenario: Scenario }) {
 
       {submitError && <ErrorBox message={submitError} />}
       <div className="flex items-center gap-3">
-        <button className="btn-primary" disabled={!canStart} onClick={start}>{submitting ? 'Starting…' : 'Start negotiation'}</button>
+        <button className="btn-primary" disabled={!canStart} onClick={start}>{submitting ? 'Starting…' : scenario.id === 'vendor-pricing' ? 'Create vendor negotiations' : 'Start negotiation'}</button>
         {missing.length > 0 && <span className="text-sm text-ink-soft">Fill in: {missing.map((m) => m.label).join(', ')}</span>}
       </div>
     </div>
