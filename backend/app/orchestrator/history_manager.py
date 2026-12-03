@@ -13,6 +13,7 @@ class HistoryManager:
         agent_id: str | None = None,
         reasoning: str | None = None,
         stance: str | None = None,
+        client_action_id: str | None = None,
     ):
         """
         Adds a new event to the negotiation history.
@@ -29,6 +30,8 @@ class HistoryManager:
             "stance": stance,
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
+        if client_action_id is not None:
+            event["client_action_id"] = client_action_id
 
         state["history"].append(event)
 

@@ -19,6 +19,7 @@ export default function HumanInput({ agentName, fields, disabled, onSubmit }: Pr
   const [action, setAction] = useState<Action>('counter');
   const [message, setMessage] = useState('');
   const [values, setValues] = useState<Record<string, string>>({});
+  const [validationError, setValidationError] = useState<string | null>(null);
   const needsTerms = action === 'offer' || action === 'counter';
 
   const submit = () => {
@@ -27,15 +28,29 @@ export default function HumanInput({ agentName, fields, disabled, onSubmit }: Pr
       offer = {};
       for (const f of fields) {
         const raw = values[f.key]?.trim();
-        if (!raw) continue;
-        offer[f.key] = f.type === 'number' ? Number(raw) : raw;
+        if (!raw) {
+          setValidationError(`Enter a value for ${f.label}.`);
+          return;
+        }
+        if (f.type === 'number') {
+          const value = Number(raw);
+          if (!Number.isFinite(value)) {
+            setValidationError(`${f.label} must be a valid number.`);
+            return;
+          }
+          offer[f.key] = value;
+        } else {
+          offer[f.key] = raw;
+        }
       }
-      if (Object.keys(offer).length === 0) offer = null;
     }
-    if (onSubmit(action, message.trim(), offer)) {
-      setMessage('');
-      setValues({});
+    if (!onSubmit(action, message.trim(), offer)) {
+      setValidationError('The connection is not ready. Your entries are still here; try again when it reconnects.');
+      return;
     }
+    // Keep the draft while the server validates it. A successful turn remounts
+    // this form for the next human turn; a recoverable error leaves it editable.
+    setValidationError(null);
   };
 
   const canSend = !disabled && message.trim().length > 0;
@@ -48,7 +63,7 @@ export default function HumanInput({ agentName, fields, disabled, onSubmit }: Pr
           {ACTIONS.map((a) => (
             <button key={a.value} type="button" role="radio" aria-checked={action === a.value}
               className={`rounded-md border px-3 py-1 text-xs font-medium ${action === a.value ? 'border-teal bg-teal-tint text-teal-dark' : 'border-line bg-white text-ink-soft hover:bg-paper'}`}
-              onClick={() => setAction(a.value)}>{a.label}</button>
+              onClick={() => { setAction(a.value); setValidationError(null); }}>{a.label}</button>
           ))}
         </div>
       </div>
@@ -59,7 +74,7 @@ export default function HumanInput({ agentName, fields, disabled, onSubmit }: Pr
             <label key={f.key} className="text-xs text-ink-soft">
               {f.label}{f.unit ? ` (${f.unit})` : ''}
               <input className="input mt-1" type={f.type === 'number' ? 'number' : 'text'} value={values[f.key] ?? ''}
-                onChange={(e) => setValues({ ...values, [f.key]: e.target.value })} />
+                onChange={(e) => { setValues({ ...values, [f.key]: e.target.value }); setValidationError(null); }} />
             </label>
           ))}
         </div>
@@ -67,9 +82,10 @@ export default function HumanInput({ agentName, fields, disabled, onSubmit }: Pr
 
       <label className="block text-xs text-ink-soft">
         Message
-        <textarea className="input mt-1" rows={3} value={message} onChange={(e) => setMessage(e.target.value)}
+        <textarea className="input mt-1" rows={3} value={message} onChange={(e) => { setMessage(e.target.value); setValidationError(null); }}
           placeholder="Explain your position or respond to the last offer" />
       </label>
+      {validationError && <p className="text-sm text-brick" role="alert">{validationError}</p>}
       <div className="flex justify-end">
         <button type="submit" className="btn-primary" disabled={!canSend}>Send</button>
       </div>

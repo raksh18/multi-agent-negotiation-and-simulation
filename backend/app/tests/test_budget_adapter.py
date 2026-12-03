@@ -32,6 +32,15 @@ def test_maps_context():
     assert agent.name == "Finance Lead" and agent.personality == "risk-averse"
 
 
+def test_budget_model_and_fallback_are_scenario_specific(monkeypatch):
+    monkeypatch.setenv("LLM_MODEL_PROJECT_BUDGET", "gemini/gemini-3.8-flash")
+    monkeypatch.setenv("LLM_FALLBACK_MODELS_PROJECT_BUDGET", "gemini/gemini-3.5-flash-lite")
+    monkeypatch.setenv("LLM_FALLBACK_MODELS", "ollama_chat/unrelated")
+    _, agent = context_to_budget(CTX)
+    assert agent.model == "gemini/gemini-3.8-flash"
+    assert agent.fallback_models == ["gemini/gemini-3.5-flash-lite"]
+
+
 def test_missing_total_budget_is_a_clear_error():
     with pytest.raises(ValueError, match="total_budget"):
         context_to_budget({**CTX, "parameters": {"project_requirements": "Build something useful."}})

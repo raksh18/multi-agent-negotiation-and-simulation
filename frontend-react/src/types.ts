@@ -73,9 +73,8 @@ export interface Session {
   pricing_session_id?: string | null;
   vendor_id?: string | null;
   vendor_name?: string | null;
-  vendor_strategy?: string | null;
   negotiation_visibility?: 'private' | null;
-  agents: AgentConfig[];
+  agents: Array<Pick<AgentConfig, 'id' | 'name' | 'role'> & { personality?: Personality; type?: 'human' | 'ai'; is_human?: boolean }>;
   offer_fields: OfferField[];
 }
 
@@ -89,13 +88,14 @@ export interface Turn {
   stance: Stance;
   offer: Offer | null;
   timestamp: string;
+  client_action_id?: string;
 }
 
 export interface Metrics {
   round: number;
   max_rounds: number;
   stances: Record<string, Stance>;
-  satisfaction: Record<string, number>; // 0-100 per agent
+  satisfaction: Record<string, number>; // null evaluations are omitted
 }
 
 export type SessionStatus = 'agreement' | 'breakdown' | 'deadlock';
@@ -103,8 +103,8 @@ export type SessionStatus = 'agreement' | 'breakdown' | 'deadlock';
 export interface AgentResult {
   agent_id: string;
   name: string;
-  satisfaction: number; // 0-100
-  concessions_made: number;
+  satisfaction: number | null; // 0-100; null means not evaluated
+  concessions_made: number | null;
   notes: string | null;
 }
 
@@ -135,11 +135,11 @@ export type ServerEvent =
   | { type: 'awaiting_human'; agent_id: string }
   | { type: 'deadlock'; message: string }
   | { type: 'finished'; status: SessionStatus }
-  | { type: 'error'; message: string };
+  | { type: 'error'; message: string; recoverable?: boolean; agent_id?: string };
 
 export type ClientEvent =
   | { type: 'start' }
-  | { type: 'human_turn'; action: Action; message: string; offer: Offer | null };
+  | { type: 'human_turn'; client_action_id: string; action: Action; message: string; offer: Offer | null };
 
 export interface VendorPricingStartRequest {
   number_of_vendors: number;
@@ -154,7 +154,6 @@ export interface VendorPricingStartRequest {
 export interface VendorPricingVendorSession {
   vendor_id: string;
   vendor_name: string;
-  strategy: string;
   session_id: string;
   status: string;
   current_round: number;

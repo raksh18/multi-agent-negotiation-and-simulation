@@ -7,6 +7,7 @@ import os
 import math
 
 from langchain_google_genai import ChatGoogleGenerativeAI
+from app.job_offer.config import job_offer_model
 
 
 class HRAgent:
@@ -32,7 +33,7 @@ class HRAgent:
             )
 
         self.llm = ChatGoogleGenerativeAI(
-            model="gemini-3.5-flash-lite",
+            model=job_offer_model(),
             google_api_key=api_key,
             temperature=0.2,
         )

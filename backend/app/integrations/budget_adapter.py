@@ -137,6 +137,12 @@ def context_to_budget(
         personality=str(
             _get(agent_data, "personality", default="collaborative")
         ),
+        model=os.getenv("LLM_MODEL_PROJECT_BUDGET"),
+        fallback_models=[
+            name.strip()
+            for name in os.getenv("LLM_FALLBACK_MODELS_PROJECT_BUDGET", "").split(",")
+            if name.strip()
+        ],
     )
 
     last_offer = _numbers(

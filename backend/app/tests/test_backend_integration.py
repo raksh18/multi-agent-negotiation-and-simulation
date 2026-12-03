@@ -64,6 +64,12 @@ def test_scenario_routes_and_missing_scenario(client):
     assert {scenario["id"] for scenario in scenarios.json()} == {"vendor-pricing", "job-offer", "project-budget"}
     assert client.get("/api/scenarios/vendor-pricing").json()["agents"][0]["id"] == "buyer"
     assert client.get("/api/scenarios/missing").status_code == 404
+    budget_check = client.post("/api/budget/validate", json={
+        "total_budget": 100,
+        "offer": {"development": 60, "operations": 40},
+    })
+    assert budget_check.status_code == 200
+    assert budget_check.json()["valid"] is True
 
 
 def test_create_session_roundtrips_frontend_session_and_transcript(client):
@@ -210,7 +216,9 @@ def test_websocket_practice_human_turn_and_disconnect_recovery(client):
             "type": "human_turn", "client_action_id": "human-1", "action": "offer",
             "message": "Offer", "offer": TEST_VENDOR_OFFER.copy(),
         })
-        assert socket.receive_json()["type"] == "turn"
+        turn = socket.receive_json()
+        assert turn["type"] == "turn"
+        assert turn["turn"]["client_action_id"] == "human-1"
         assert socket.receive_json()["type"] == "metrics"
         error = socket.receive_json()
         assert error["type"] == "error"
@@ -239,10 +247,36 @@ def test_websocket_disconnect_preserves_state_and_reconnect_replays_history(clie
     assert len(state["history"]) == 1
     with client.websocket_connect(f"/ws/negotiations/{session_id}") as socket:
         socket.send_json({"type": "start"})
-        assert socket.receive_json()["type"] == "turn"  # replay persisted event
+        replayed = socket.receive_json()
+        assert replayed["type"] == "turn"  # replay persisted event
+        assert replayed["turn"]["client_action_id"] == "reconnect-1"
         assert socket.receive_json()["type"] == "metrics"
         error = socket.receive_json()
         assert error["type"] == "error"  # missing reasoning provider remains explicit
+
+
+def test_websocket_recoverable_human_validation_allows_corrected_retry(client):
+    session_id = create_session(client, mode="practice", user_agent_id="buyer")
+    with client.websocket_connect(f"/ws/negotiations/{session_id}") as socket:
+        socket.send_json({"type": "start"})
+        assert socket.receive_json()["type"] == "metrics"
+        assert socket.receive_json()["type"] == "awaiting_human"
+        socket.send_json({
+            "type": "human_turn", "action": "offer",
+            "message": "Missing the required client action ID", "offer": TEST_VENDOR_OFFER.copy(),
+        })
+        error = socket.receive_json()
+        assert error["type"] == "error"
+        assert error["recoverable"] is True
+        assert error["agent_id"] == "buyer"
+        socket.send_json({
+            "type": "human_turn", "client_action_id": "corrected-action-1", "action": "offer",
+            "message": "Corrected offer", "offer": TEST_VENDOR_OFFER.copy(),
+        })
+        turn = socket.receive_json()
+        assert turn["type"] == "turn"
+        assert turn["turn"]["client_action_id"] == "corrected-action-1"
+        assert socket.receive_json()["type"] == "metrics"
 
 
 def test_only_one_websocket_controls_a_session_at_a_time(client):

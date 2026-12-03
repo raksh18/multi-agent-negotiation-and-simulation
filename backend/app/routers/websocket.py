@@ -12,6 +12,7 @@ from app.integrations.agents import (
     get_evaluation_agent,
     get_reasoning_agent,
 )
+from app.integrations.llm_agent import LLMConfigurationError
 from app.orchestrator.agent import (
     AgentTurnError,
     NegotiationNotFoundError,
@@ -80,8 +81,11 @@ def _metrics(state: dict) -> dict[str, Any]:
         agent_id: result["satisfaction"]
         for agent_id, result in evaluated.items()
         if isinstance(result, dict)
+        and not isinstance(result.get("satisfaction"), bool)
         and isinstance(result.get("satisfaction"), (int, float))
     }
+    if state.get("negotiation_visibility") == "private":
+        satisfaction = {}
 
     stances = {}
 
@@ -113,6 +117,18 @@ async def _send(
         RuntimeError,
     ):
         return False
+
+
+def _ai_error_message(exc: Exception, state: dict) -> str:
+    if state.get("negotiation_visibility") != "private":
+        return f"AI turn failed: {exc}"
+    # Configuration failures have fixed, actionable messages and do not include
+    # model prompts. Other provider/validation exceptions may echo private input.
+    if isinstance(exc, LLMConfigurationError) or str(exc) == (
+        "Reasoning Agent action conflicts with Offer Evaluation Agent decision"
+    ):
+        return f"AI turn failed: {exc}"
+    return "AI turn failed. See server logs for details."
 
 
 def _ai_context(
@@ -333,6 +349,7 @@ async def _emit_turn_and_metrics(
             "turn": _turn_from_event(
                 event,
                 agent_by_id,
+                include_reasoning=latest_state.get("negotiation_visibility") != "private",
             ),
         },
     ):
@@ -534,6 +551,7 @@ async def negotiation_socket(
                         "Invalid start event: "
                         f"{exc.errors()[0]['msg']}"
                     ),
+                    "recoverable": False,
                 },
             )
 
@@ -579,6 +597,7 @@ async def negotiation_socket(
                         "turn": _turn_from_event(
                             event,
                             agent_by_id,
+                            include_reasoning=state.get("negotiation_visibility") != "private",
                         ),
                     },
                 ):
@@ -661,6 +680,8 @@ async def negotiation_socket(
                                         "Invalid human turn: "
                                         f"{exc.errors()[0]['msg']}"
                                     ),
+                                    "recoverable": True,
+                                    "agent_id": current["id"],
                                 },
                             ):
                                 return
@@ -697,6 +718,8 @@ async def negotiation_socket(
                                 {
                                     "type": "error",
                                     "message": str(exc),
+                                    "recoverable": True,
+                                    "agent_id": current["id"],
                                 },
                             ):
                                 return
@@ -733,7 +756,8 @@ async def negotiation_socket(
                             websocket,
                             {
                                 "type": "error",
-                                "message": f"AI turn failed: {exc}",
+                                "message": _ai_error_message(exc, state),
+                                "recoverable": False,
                             },
                         )
                         return
@@ -767,7 +791,8 @@ async def negotiation_socket(
                             websocket,
                             {
                                 "type": "error",
-                                "message": f"AI turn failed: {exc}",
+                                "message": _ai_error_message(exc, state),
+                                "recoverable": False,
                             },
                         )
 
@@ -812,6 +837,7 @@ async def negotiation_socket(
             {
                 "type": "error",
                 "message": "Negotiation stream failed",
+                "recoverable": False,
             },
         )
 

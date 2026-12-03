@@ -120,6 +120,11 @@ class OrchestratorAgent:
                 unknown = set(offer) - set(fields)
                 if unknown:
                     raise AgentTurnError(f"Unknown offer fields: {', '.join(sorted(unknown))}")
+                missing = set(fields) - set(offer)
+                if missing:
+                    raise AgentTurnError(
+                        f"Missing offer fields: {', '.join(sorted(missing))}"
+                    )
                 for key, value in offer.items():
                     field_type = fields[key]["type"]
                     if field_type == "number" and (
@@ -150,6 +155,7 @@ class OrchestratorAgent:
                 message=message,
                 reasoning=reasoning,
                 stance=stance,
+                client_action_id=client_action_id,
             )
             if normalized_action == "accept":
                 state["status"] = "agreement"

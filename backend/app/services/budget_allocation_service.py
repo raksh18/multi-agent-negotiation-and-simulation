@@ -1,6 +1,8 @@
 """Standalone allocation: requirements + total budget -> validated allocation with reasoning."""
 from __future__ import annotations
 
+import os
+
 from app.schemas.budget import BudgetAllocation, BudgetAllocationResponse, BudgetRequest, ValidationResult
 from app.services.budget_validator import allocation_to_offer, fix_rounding_drift, validate_offer
 from app.services.llm import structured_call
@@ -30,7 +32,9 @@ def _prompt(req: BudgetRequest, errors: list[str] | None) -> str:
 
 class BudgetAllocationService:
     def __init__(self, model: str | None = None, max_attempts: int = 3):
-        self.model = model
+        self.model = model if model is not None else os.getenv("LLM_MODEL_PROJECT_BUDGET")
+        raw_fallbacks = os.getenv("LLM_FALLBACK_MODELS_PROJECT_BUDGET", "")
+        self.fallback_models = [name.strip() for name in raw_fallbacks.split(",") if name.strip()]
         self.max_attempts = max_attempts
 
     async def allocate(self, req: BudgetRequest) -> BudgetAllocationResponse:
@@ -39,8 +43,27 @@ class BudgetAllocationService:
         offer: dict[str, float] = {}
         result: ValidationResult | None = None
 
+        if not self.model:
+            raise RuntimeError(
+                "LLM_MODEL_PROJECT_BUDGET is not set. Configure it in your .env."
+            )
+        if not self.model.lower().startswith("gemini/"):
+            raise RuntimeError(
+                "LLM_MODEL_PROJECT_BUDGET must use the Gemini provider."
+            )
+        if any(not name.lower().startswith("gemini/") for name in self.fallback_models):
+            raise RuntimeError(
+                "LLM_FALLBACK_MODELS_PROJECT_BUDGET must contain only Gemini models."
+            )
+
         for attempt in range(1, self.max_attempts + 1):
-            allocation = await structured_call(BudgetAllocation, SYSTEM, _prompt(req, errors), model=self.model)
+            allocation = await structured_call(
+                BudgetAllocation,
+                SYSTEM,
+                _prompt(req, errors),
+                model=self.model,
+                fallback_models=self.fallback_models,
+            )
             offer, dupes = allocation_to_offer(allocation)
             offer = fix_rounding_drift(offer, req.total_budget)
             result = validate_offer(offer, req.total_budget, req.categories)

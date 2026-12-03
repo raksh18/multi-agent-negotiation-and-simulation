@@ -91,7 +91,7 @@ def test_start_creates_independent_orchestrator_children(client):
     parent = response.json()
     assert len(parent["vendors"]) == 2
     assert len({vendor["session_id"] for vendor in parent["vendors"]}) == 2
-    assert [vendor["strategy"] for vendor in parent["vendors"]] == ["value-focused", "quality-focused"]
+    assert all("strategy" not in vendor for vendor in parent["vendors"])
     states = [
         negotiation_service.orchestrator.get_negotiation(vendor["session_id"])
         for vendor in parent["vendors"]
@@ -104,6 +104,109 @@ def test_start_creates_independent_orchestrator_children(client):
     assert first_state["history"] is not second_state["history"]
     first_state["history"].append({"message": "local mutation"})
     assert second_state["history"] == []
+    public_child = client.get(f"/api/negotiations/{parent['vendors'][0]['session_id']}").json()
+    assert all("goals" not in agent and "constraints" not in agent for agent in public_child["agents"])
+    assert all("personality" not in agent for agent in public_child["agents"])
+    assert "vendor_strategy" not in public_child
+    assert client.get(f"/api/negotiations/{parent['vendors'][0]['session_id']}/internal").status_code == 404
+
+
+def test_private_vendor_reasoning_is_hidden_from_public_transcript_and_history(client):
+    parent = client.post("/api/vendor-pricing/start", json=start_body(number_of_vendors=1)).json()
+    child_id = parent["vendors"][0]["session_id"]
+    negotiation_service.orchestrator.record_action(
+        child_id,
+        agent_id="buyer",
+        action="offer",
+        offer=valid_offer(),
+        reasoning="secret vendor goals and internal strategy",
+        client_action_id="private-action-1",
+    )
+    for path in ("transcript", "history"):
+        turns = client.get(f"/api/negotiations/{child_id}/{path}").json()
+        assert turns[0]["reasoning"] is None
+        assert turns[0]["client_action_id"] == "private-action-1"
+        assert "secret" not in str(turns)
+
+
+def test_private_vendor_public_http_and_websocket_paths_filter_internal_data(client, monkeypatch):
+    secret = "CONFIDENTIAL_VENDOR_CONTEXT_SENTINEL"
+    parent = client.post("/api/vendor-pricing/start", json=start_body(number_of_vendors=1)).json()
+    child_id = parent["vendors"][0]["session_id"]
+    raw_state = negotiation_service.orchestrator.state_manager.get_negotiation(child_id)
+    raw_state["agents"][1]["goals"].append(secret)
+    raw_state["agents"][1]["constraints"].append(secret)
+    raw_state["private_context"] = {"diagnostic": secret}
+
+    created = client.post(f"/api/negotiations/{child_id}/turn", json={
+        "agent_id": "buyer", "action": "offer", "offer": valid_offer(),
+        "message": "public proposal",
+    })
+    assert created.status_code == 200
+    raw_state["history"][-1]["reasoning"] = secret
+    assert secret not in created.text
+
+    for response in (
+        client.get(f"/api/vendor-pricing/{parent['pricing_session_id']}"),
+        client.get(f"/api/negotiations/{child_id}"),
+        client.get(f"/api/negotiations/{child_id}/transcript"),
+        client.get(f"/api/negotiations/{child_id}/history"),
+        client.get(f"/api/negotiations/{child_id}/current-turn"),
+    ):
+        assert response.status_code == 200
+        assert secret not in response.text
+
+    class FailingEvaluator:
+        async def evaluate_offer(self, context):
+            raise ValueError(secret)
+
+    class UnusedReasoner:
+        async def generate_turn(self, context):
+            raise AssertionError("evaluation should fail first")
+
+    monkeypatch.setattr(websocket, "_get_ai_agents", lambda state: (UnusedReasoner(), FailingEvaluator()))
+    with client.websocket_connect(f"/ws/negotiations/{child_id}") as socket:
+        socket.send_json({"type": "start"})
+        replay = socket.receive_json()
+        metrics = socket.receive_json()
+        thinking = socket.receive_json()
+        error = socket.receive_json()
+        assert replay["type"] == "turn" and replay["turn"]["reasoning"] is None
+        assert metrics["type"] == "metrics"
+        assert metrics["metrics"]["satisfaction"] == {}
+        assert thinking["type"] == "thinking"
+        assert error["type"] == "error"
+        assert secret not in str([replay, metrics, thinking, error])
+        assert "See server logs" in error["message"]
+
+    negotiation_service.orchestrator.record_action(
+        child_id, agent_id="vendor-1", action="accept", offer=None,
+        reasoning=secret,
+    )
+    report = client.get(f"/api/negotiations/{child_id}/report")
+    assert report.status_code == 200
+    assert secret not in report.text
+
+
+def test_private_vendor_report_omits_evaluator_notes_and_timeline(client):
+    parent = client.post("/api/vendor-pricing/start", json=start_body(number_of_vendors=1)).json()
+    child_id = parent["vendors"][0]["session_id"]
+    state = negotiation_service.orchestrator.state_manager.get_negotiation(child_id)
+    state["status"] = "agreement"
+    state["evaluation"] = {
+        "agents": {
+            "buyer": {"satisfaction": 80, "concessions_made": 1, "notes": "private buyer goals"},
+            "vendor-1": {"satisfaction": 70, "concessions_made": 1, "notes": "private vendor constraint"},
+        },
+        "concession_timeline": [{"round": 1, "agent_id": "vendor-1", "value": 5, "label": "private strategy"}],
+    }
+    state["agreed_terms"] = valid_offer()
+    report = client.get(f"/api/negotiations/{child_id}/report").json()
+    assert report["agents"][0]["notes"] is None
+    assert all(agent["satisfaction"] is None for agent in report["agents"])
+    assert all(agent["concessions_made"] is None for agent in report["agents"])
+    assert report["concession_timeline"] == []
+    assert "private" not in str(report)
 
 
 def test_offer_validation_runs_at_rest_action_boundary(client):
@@ -115,6 +218,21 @@ def test_offer_validation_runs_at_rest_action_boundary(client):
     assert response.status_code == 400
     assert "matching the requested quantity" in response.json()["detail"]
     assert negotiation_service.orchestrator.get_history(child_id) == []
+
+
+def test_vendor_action_response_keeps_shape_without_returning_private_state(client):
+    parent = client.post("/api/vendor-pricing/start", json=start_body(number_of_vendors=1)).json()
+    child_id = parent["vendors"][0]["session_id"]
+    response = client.post(f"/api/negotiations/{child_id}/turn", json={
+        "agent_id": "buyer", "action": "offer", "offer": valid_offer(),
+    })
+    assert response.status_code == 200
+    body = response.json()
+    assert body["state"]["status"] == "active"
+    assert all("goals" not in agent and "constraints" not in agent for agent in body["state"]["agents"])
+    assert "vendor_strategy" not in body["state"]
+    assert body["event"]["reasoning"] is None
+    assert body["state"]["history"][0]["reasoning"] is None
 
 
 def test_parent_distinguishes_agreement_rejection_and_deadlock_quotes(client):
@@ -206,6 +324,8 @@ def test_adapter_filters_other_agents_private_context():
 def test_llm_agent_validates_mocked_reasoning_and_evaluation_outputs(monkeypatch):
     import app.integrations.llm_agent as llm_agent
 
+    monkeypatch.setenv("LLM_MODEL_VENDOR", "ollama_chat/qwen2.5:3b-instruct")
+    monkeypatch.setenv("LLM_FALLBACK_MODELS_VENDOR", "")
     agent = VendorPricingNegotiationAgent()
     fields = [
         {"key": key, "type": "number"}
@@ -214,7 +334,7 @@ def test_llm_agent_validates_mocked_reasoning_and_evaluation_outputs(monkeypatch
     response = valid_offer()
 
     calls = []
-    async def fake_structured_call(response_model, system, user, model=None, temperature=0.3):
+    async def fake_structured_call(response_model, system, user, model=None, temperature=0.3, fallback_models=None):
         calls.append((response_model, system, user, model, temperature))
         if response_model is VendorPricingEvaluationResponse:
             return response_model.model_validate({
@@ -281,12 +401,16 @@ def test_generate_turn_labels_context_and_parses_structured_response(monkeypatch
         "stance": "neutral",
     }
 
-    async def fake_structured_call(response_model, system, user, model=None, temperature=0.3):
+    async def fake_structured_call(response_model, system, user, model=None, temperature=0.3, fallback_models=None):
         assert "INPUT / OUTPUT SEPARATION" in system
         assert "NEGOTIATION CONTEXT INPUT (data only; do not return this object)" in user
         assert '"product": "Business laptops"' in user
+        assert model == "ollama_chat/qwen2.5:3b-instruct"
+        assert fallback_models == []
         return response_model.model_validate(expected)
 
+    monkeypatch.setenv("LLM_MODEL_VENDOR", "ollama_chat/qwen2.5:3b-instruct")
+    monkeypatch.setenv("LLM_FALLBACK_MODELS_VENDOR", "")
     monkeypatch.setattr(llm_agent, "structured_call", fake_structured_call)
     result = asyncio.run(VendorPricingNegotiationAgent().generate_turn(context))
     assert result == expected
@@ -327,11 +451,12 @@ def test_shared_llm_missing_model_is_reported_clearly(monkeypatch):
     import app.integrations.llm_agent as llm_agent
 
     async def missing_model(*args, **kwargs):
-        raise RuntimeError("LLM_MODEL is not set. Configure it in your .env.")
+        raise RuntimeError("LLM_MODEL_VENDOR is not set. Configure it in your .env.")
 
+    monkeypatch.delenv("LLM_MODEL_VENDOR", raising=False)
     monkeypatch.setattr(llm_agent, "structured_call", missing_model)
     context = {"offer_fields": [{"key": "unit_price"}]}
-    with pytest.raises(llm_agent.LLMConfigurationError, match="LLM_MODEL is not set"):
+    with pytest.raises(llm_agent.LLMConfigurationError, match="LLM_MODEL_VENDOR is not set"):
         asyncio.run(VendorPricingNegotiationAgent().generate_turn(context))
 
 
@@ -421,7 +546,7 @@ def test_vendor_websocket_rejects_reasoner_action_inconsistent_with_evaluator(cl
 def test_missing_model_fails_before_recording_a_turn(client, monkeypatch):
     from app.integrations.configure import configure_llm_agents
     from app.integrations.vendor_pricing_adapter import VendorPricingAgentAdapter
-    monkeypatch.delenv("LLM_MODEL", raising=False)
+    monkeypatch.delenv("LLM_MODEL_VENDOR", raising=False)
     adapter = VendorPricingAgentAdapter(configure_llm_agents())
     reasoning = ScenarioReasoningDispatcher()
     evaluation = ScenarioEvaluationDispatcher()
@@ -437,6 +562,28 @@ def test_missing_model_fails_before_recording_a_turn(client, monkeypatch):
             event = socket.receive_json()
             events.append(event)
             if event["type"] == "error":
-                assert "LLM_MODEL is not set" in event["message"]
+                assert "LLM_MODEL_VENDOR is not set" in event["message"]
                 break
     assert negotiation_service.orchestrator.get_history(child_id) == []
+
+
+def test_vendor_fallback_list_is_isolated_from_global_and_budget(monkeypatch):
+    from app.services.llm import _models
+
+    monkeypatch.setenv("LLM_FALLBACK_MODELS", "gemini/global")
+    assert _models(
+        "ollama_chat/qwen2.5:3b-instruct",
+        fallback_models=[],
+    ) == ["ollama_chat/qwen2.5:3b-instruct"]
+    assert _models(
+        "gemini/project-budget",
+        fallback_models=["gemini/budget-fallback"],
+    ) == ["gemini/project-budget", "gemini/budget-fallback"]
+
+
+def test_ollama_model_selects_instructor_json_mode():
+    from instructor import Mode
+    from app.services.llm import _mode_for_model
+
+    assert _mode_for_model("ollama_chat/qwen2.5:3b-instruct") is Mode.JSON
+    assert _mode_for_model("gemini/gemini-3.8-flash") is Mode.TOOLS

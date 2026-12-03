@@ -111,7 +111,6 @@ def start_vendor_pricing(data: VendorPricingStartRequest) -> dict:
             vendor_sessions.append({
                 "vendor_id": vendor["id"],
                 "vendor_name": vendor["name"],
-                "strategy": vendor["vendor_strategy"],
                 "session_id": state["negotiation_id"],
                 "status": state["status"],
                 "current_round": state["current_round"],

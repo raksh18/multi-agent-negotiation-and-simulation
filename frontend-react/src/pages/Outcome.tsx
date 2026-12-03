@@ -56,11 +56,13 @@ export default function Outcome() {
           <div className="mt-3 space-y-4">
             {report.agents.map((a, i) => (
               <div key={a.agent_id}>
-                <div className="flex justify-between text-sm"><span className="font-medium">{a.name}</span><span>{Math.round(a.satisfaction)}%</span></div>
-                <div className="mt-1 h-2 overflow-hidden rounded-full bg-paper">
-                  <div className="h-full rounded-full" style={{ width: `${a.satisfaction}%`, background: agentColor(i) }} />
-                </div>
-                <p className="mt-1 text-xs text-ink-soft">{a.concessions_made} concessions{a.notes ? ` · ${a.notes}` : ''}</p>
+                <div className="flex justify-between text-sm"><span className="font-medium">{a.name}</span><span>{a.satisfaction == null ? 'Not evaluated' : `${Math.round(a.satisfaction)}%`}</span></div>
+                {a.satisfaction != null && (
+                  <div className="mt-1 h-2 overflow-hidden rounded-full bg-paper">
+                    <div className="h-full rounded-full" style={{ width: `${a.satisfaction}%`, background: agentColor(i) }} />
+                  </div>
+                )}
+                <p className="mt-1 text-xs text-ink-soft">{a.concessions_made == null ? 'Not evaluated' : `${a.concessions_made} concessions`}{a.notes ? ` · ${a.notes}` : ''}</p>
               </div>
             ))}
           </div>

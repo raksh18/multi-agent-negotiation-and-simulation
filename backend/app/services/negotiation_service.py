@@ -12,12 +12,13 @@ orchestrator = OrchestratorAgent()
 
 
 def start_negotiation(data):
-    return orchestrator.start_negotiation(
+    state = orchestrator.start_negotiation(
         scenario=data.scenario,
         mode=data.mode,
         agents=[agent.model_dump(exclude_none=True) for agent in data.agents],
         max_rounds=data.max_rounds,
     )
+    return _public_state(state)
 
 
 def start_frontend_negotiation(data):
@@ -86,6 +87,9 @@ def start_frontend_negotiation(data):
 
 def get_frontend_session(negotiation_id: str):
     state = orchestrator.get_negotiation(negotiation_id)
+    public_agent_fields = ("id", "name", "role", "type", "is_human")
+    if state.get("negotiation_visibility") != "private":
+        public_agent_fields = (*public_agent_fields, "personality")
     return {
         "session_id": state["negotiation_id"],
         "scenario_id": state["scenario_id"],
@@ -99,20 +103,21 @@ def get_frontend_session(negotiation_id: str):
         "pricing_session_id": state.get("pricing_session_id"),
         "vendor_id": state.get("vendor_id"),
         "vendor_name": state.get("vendor_name"),
-        "vendor_strategy": state.get("vendor_strategy"),
         "negotiation_visibility": state.get("negotiation_visibility"),
         "agents": [
-            {key: agent.get(key, default) for key, default in (
-                ("id", ""), ("name", ""), ("role", ""), ("goals", []),
-                ("constraints", []), ("personality", "collaborative"),
-            )}
+            {key: agent.get(key) for key in public_agent_fields}
             for agent in state["agents"]
         ],
         "offer_fields": state["offer_fields"],
     }
 
 
-def _turn_from_event(event: dict[str, Any], agent_by_id: dict[str, dict]):
+def _turn_from_event(
+    event: dict[str, Any],
+    agent_by_id: dict[str, dict],
+    *,
+    include_reasoning: bool = True,
+):
     agent = agent_by_id.get(event["agent_id"], {})
     action = "counter" if event["action"] == "counteroffer" else event["action"]
     return {
@@ -121,17 +126,65 @@ def _turn_from_event(event: dict[str, Any], agent_by_id: dict[str, dict]):
         "agent_name": agent.get("name", event.get("agent", "Unknown agent")),
         "action": action,
         "message": event.get("message", ""),
-        "reasoning": event.get("reasoning"),
+        "reasoning": event.get("reasoning") if include_reasoning else None,
         "stance": event.get("stance") or "unknown",
         "offer": event.get("offer"),
         "timestamp": event["timestamp"],
+        **({"client_action_id": event["client_action_id"]} if event.get("client_action_id") else {}),
     }
 
 
 def get_frontend_transcript(negotiation_id: str):
     state = orchestrator.get_negotiation(negotiation_id)
     agent_by_id = {agent["id"]: agent for agent in state["agents"]}
-    return [_turn_from_event(event, agent_by_id) for event in state["history"]]
+    include_reasoning = state.get("negotiation_visibility") != "private"
+    return [
+        _turn_from_event(event, agent_by_id, include_reasoning=include_reasoning)
+        for event in state["history"]
+    ]
+
+
+def get_frontend_current_turn(negotiation_id: str):
+    current = orchestrator.get_current_turn(negotiation_id)
+    if current is None:
+        return None
+    return {
+        key: current[key]
+        for key in ("id", "name", "role", "type", "is_human")
+        if key in current
+    }
+
+
+def _public_state(state: dict[str, Any]) -> dict[str, Any]:
+    """Keep the legacy action response shape while filtering private agent data."""
+    public = deepcopy(state)
+    private = state.get("negotiation_visibility") == "private"
+    fields = ("id", "name", "role", "type", "is_human")
+    if not private:
+        fields = (*fields, "personality")
+    public["agents"] = [
+        {key: agent[key] for key in fields if key in agent}
+        for agent in state.get("agents", [])
+    ]
+    if private:
+        public.pop("vendor_strategy", None)
+        public.pop("private_context", None)
+        for event in public.get("history", []):
+            event["reasoning"] = None
+        evaluation = public.get("evaluation")
+        if isinstance(evaluation, dict):
+            public["evaluation"] = {
+                "agents": {
+                    agent_id: {
+                        "satisfaction": None,
+                        "concessions_made": None,
+                    }
+                    for agent_id, result in evaluation.get("agents", {}).items()
+                    if isinstance(result, dict)
+                },
+                "concession_timeline": [],
+            }
+    return public
 
 
 def get_frontend_report(negotiation_id: str):
@@ -148,9 +201,21 @@ def get_frontend_report(negotiation_id: str):
         results.append({
             "agent_id": agent["id"],
             "name": agent["name"],
-            "satisfaction": result.get("satisfaction"),
-            "concessions_made": result.get("concessions_made"),
-            "notes": result.get("notes"),
+            "satisfaction": (
+                None
+                if state.get("negotiation_visibility") == "private"
+                else result.get("satisfaction")
+            ),
+            "concessions_made": (
+                None
+                if state.get("negotiation_visibility") == "private"
+                else result.get("concessions_made")
+            ),
+            "notes": (
+                None
+                if state.get("negotiation_visibility") == "private"
+                else result.get("notes")
+            ),
         })
 
     accepted_terms = state.get("agreed_terms")
@@ -167,6 +232,8 @@ def get_frontend_report(negotiation_id: str):
 
     # Concession measurements require the teammate evaluator's scenario-specific semantics.
     timeline = evaluation.get("concession_timeline", []) if isinstance(evaluation, dict) else []
+    if state.get("negotiation_visibility") == "private":
+        timeline = []
     return {
         "session_id": state["negotiation_id"],
         "scenario_name": state["scenario_name"],
@@ -187,7 +254,7 @@ def submit_action(negotiation_id: str, data: AgentActionRequest):
         and data.action in {"offer", "counter", "counteroffer"}
     ):
         validate_vendor_pricing_offer(data.offer, state.get("parameters", {}).get("quantity"))
-    return orchestrator.record_action(
+    result = orchestrator.record_action(
         negotiation_id=negotiation_id,
         agent_id=data.agent_id,
         agent=data.agent,
@@ -195,6 +262,10 @@ def submit_action(negotiation_id: str, data: AgentActionRequest):
         offer=data.offer,
         message=data.message,
     )
+    result["state"] = _public_state(result["state"])
+    if state.get("negotiation_visibility") == "private":
+        result["event"]["reasoning"] = None
+    return result
 
 
 def get_negotiation(negotiation_id):

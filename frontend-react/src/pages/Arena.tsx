@@ -144,7 +144,7 @@ function LiveArena({ session }: { session: Session }) {
           ))}
 
           {thinking && <p className="text-sm italic text-ink-soft" role="status">{thinking.name} is thinking…</p>}
-          {neg.runState === 'error' && <ErrorBox message={neg.error ?? 'Unknown error'} />}
+          {neg.error && <ErrorBox message={neg.error} />}
 
           {neg.runState === 'finished' && (
             <div className="card p-4 text-sm">
@@ -154,7 +154,7 @@ function LiveArena({ session }: { session: Session }) {
           )}
 
           {neg.runState === 'awaiting_human' && yourAgent && (
-            <HumanInput agentName={yourAgent.name} fields={session.offer_fields} disabled={false} onSubmit={neg.sendHumanTurn} />
+            <HumanInput agentName={yourAgent.name} fields={session.offer_fields} disabled={neg.humanTurnPending} onSubmit={neg.sendHumanTurn} />
           )}
           <div ref={bottomRef} />
         </div>

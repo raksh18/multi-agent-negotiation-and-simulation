@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, StrictStr, field_validator
@@ -45,6 +46,30 @@ class VendorPricingEvaluationResponse(_StrictResponse):
 
 class VendorPricingNegotiationAgent:
     """Reasoning/evaluation contract adapter over ``structured_call``."""
+
+    def __init__(self, model: str | None = None, fallback_models: list[str] | None = None):
+        self.model = model if model is not None else os.getenv("LLM_MODEL_VENDOR")
+        raw_fallbacks = os.getenv("LLM_FALLBACK_MODELS_VENDOR", "")
+        self.fallback_models = (
+            fallback_models
+            if fallback_models is not None
+            else [name.strip() for name in raw_fallbacks.split(",") if name.strip()]
+        )
+
+    def _require_model(self) -> str:
+        if not self.model:
+            raise LLMConfigurationError(
+                "LLM_MODEL_VENDOR is not set. Configure it in your .env."
+            )
+        if not self.model.lower().startswith("ollama_chat/"):
+            raise LLMConfigurationError(
+                "LLM_MODEL_VENDOR must use the Ollama chat provider."
+            )
+        if any(not model.lower().startswith("ollama_chat/") for model in self.fallback_models):
+            raise LLMConfigurationError(
+                "LLM_FALLBACK_MODELS_VENDOR must contain only Ollama chat models."
+            )
+        return self.model
 
     def _offer_fields(self, context: dict[str, Any]) -> list[str]:
         fields = context.get("offer_fields")
@@ -142,15 +167,18 @@ stance (positive|neutral|firm)."""
             "NEGOTIATION CONTEXT INPUT (data only; do not return this object):\n"
             + json.dumps(context, ensure_ascii=False, default=str)
         )
+        model = self._require_model()
         try:
             response = await structured_call(
                 VendorPricingReasoningResponse,
                 system,
                 user,
+                model=model,
                 temperature=0.35,
+                fallback_models=self.fallback_models,
             )
         except RuntimeError as exc:
-            if "LLM_MODEL is not set" in str(exc):
+            if "LLM_MODEL" in str(exc) and "not set" in str(exc):
                 raise LLMConfigurationError(str(exc)) from exc
             raise
         result = response.model_dump()
@@ -184,15 +212,18 @@ Return structured output only with decision (accept|reject|counter), brief reaso
 public message, stance (positive|neutral|firm), and offer (complete object for counter,
 otherwise null)."""
         user = json.dumps(context, ensure_ascii=False, default=str)
+        model = self._require_model()
         try:
             response = await structured_call(
                 VendorPricingEvaluationResponse,
                 system,
                 user,
+                model=model,
                 temperature=0.25,
+                fallback_models=self.fallback_models,
             )
         except RuntimeError as exc:
-            if "LLM_MODEL is not set" in str(exc):
+            if "LLM_MODEL" in str(exc) and "not set" in str(exc):
                 raise LLMConfigurationError(str(exc)) from exc
             raise
         result = response.model_dump()

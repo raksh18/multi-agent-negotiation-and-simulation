@@ -3,7 +3,7 @@ import { agentColor } from '../lib/utils';
 import StanceBadge from './StanceBadge';
 
 interface Props {
-  agents: AgentConfig[];
+  agents: Array<Pick<AgentConfig, 'id' | 'name' | 'role'> & { personality?: AgentConfig['personality'] }>;
   metrics: Metrics | null;
   maxRounds: number;
   turnCount: number;
@@ -50,7 +50,7 @@ export default function MetricsPanel({ agents, metrics, maxRounds, turnCount, th
                 </div>
                 {stance && <StanceBadge stance={stance} />}
               </div>
-              <p className="mt-0.5 text-xs text-ink-soft">{a.role} · {a.personality}</p>
+              <p className="mt-0.5 text-xs text-ink-soft">{a.role}{a.personality ? ` · ${a.personality}` : ''}</p>
               {thinkingAgentId === a.id && <p className="mt-1 text-xs italic text-teal">Thinking…</p>}
               {sat !== undefined && (
                 <div className="mt-2">

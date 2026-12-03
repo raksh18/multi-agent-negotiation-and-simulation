@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import os
 
 from app.schemas.budget import AgentTurn, BudgetContext, OfferEvaluation
 from app.services.budget_validator import fix_rounding_drift, validate_offer
@@ -44,6 +45,7 @@ class BudgetAgent:
         personality: str,
         model: str | None = None,
         max_attempts: int = 3,
+        fallback_models: list[str] | None = None,
     ):
         self.agent_id = agent_id
         self.name = name
@@ -51,7 +53,13 @@ class BudgetAgent:
         self.goals = goals
         self.constraints = constraints
         self.personality = personality
-        self.model = model
+        self.model = model if model is not None else os.getenv("LLM_MODEL_PROJECT_BUDGET")
+        raw_fallbacks = os.getenv("LLM_FALLBACK_MODELS_PROJECT_BUDGET", "")
+        self.fallback_models = (
+            fallback_models
+            if fallback_models is not None
+            else [name.strip() for name in raw_fallbacks.split(",") if name.strip()]
+        )
         self.max_attempts = max_attempts
 
     def _system(self) -> str:
@@ -200,6 +208,8 @@ class BudgetAgent:
         required_action: str | None = None,
     ) -> AgentTurn:
 
+        self._require_project_budget_models()
+
         errors = None
 
         for attempt in range(self.max_attempts):
@@ -209,6 +219,7 @@ class BudgetAgent:
                     self._system(),
                     self._user(ctx, errors, required_action),
                     model=self.model,
+                    fallback_models=self.fallback_models,
                 )
 
                 turn, errors = self._check(
@@ -238,6 +249,8 @@ class BudgetAgent:
 
         if not ctx.last_offer:
             raise ValueError("There is no pending offer to evaluate.")
+
+        self._require_project_budget_models()
 
         validation = validate_offer(
             ctx.last_offer,
@@ -270,6 +283,7 @@ class BudgetAgent:
                 self._user(ctx, None),
                 model=self.model,
                 temperature=0.1,
+                fallback_models=self.fallback_models,
             )
 
             if result.decision == "accept" and result.satisfaction < 40:
@@ -277,50 +291,26 @@ class BudgetAgent:
 
             return result
 
-        except Exception:
+        except Exception as exc:
             logger.exception(
-                "LLM offer evaluation failed for %s; using fallback",
+                "LLM offer evaluation failed for %s",
                 self.name,
             )
+            raise AgentTurnError(
+                f"{self.name} could not evaluate the offer; no decision was recorded."
+            ) from exc
 
-        # Deterministic fallback: never accept an invalid allocation.
-        satisfaction = 70
-
-        for category in ctx.categories:
-            amount = float(ctx.last_offer.get(category.name, 0))
-
-            if amount < category.min_amount:
-                satisfaction -= 20
-
-            if (
-                category.max_amount is not None
-                and amount > category.max_amount
-            ):
-                satisfaction -= 20
-
-        satisfaction = max(0, min(100, satisfaction))
-
-        if satisfaction >= 65:
-            decision = "accept"
-            reasoning = (
-                "The allocation is valid and satisfies the configured "
-                "category constraints."
+    def _require_project_budget_models(self) -> None:
+        if not self.model:
+            raise AgentTurnError(
+                "LLM_MODEL_PROJECT_BUDGET is not set. Configure it in your .env."
             )
-        elif satisfaction >= 35:
-            decision = "counter"
-            reasoning = (
-                "The allocation is valid but may need adjustments "
-                "to better satisfy stakeholder priorities."
+        if not self.model.lower().startswith("gemini/"):
+            raise AgentTurnError(
+                "LLM_MODEL_PROJECT_BUDGET must use the Gemini provider."
             )
-        else:
-            decision = "reject"
-            reasoning = (
-                "The allocation does not sufficiently satisfy "
-                "the configured category constraints."
+        invalid = [model for model in self.fallback_models if not model.lower().startswith("gemini/")]
+        if invalid:
+            raise AgentTurnError(
+                "LLM_FALLBACK_MODELS_PROJECT_BUDGET must contain only Gemini models."
             )
-
-        return OfferEvaluation(
-            decision=decision,
-            satisfaction=satisfaction,
-            reasoning=reasoning,
-        )

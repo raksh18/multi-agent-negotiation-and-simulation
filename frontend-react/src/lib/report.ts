@@ -58,7 +58,9 @@ export function downloadReportPDF(report: OutcomeReport, turns: Turn[]) {
 
   heading('Objective satisfaction by agent');
   report.agents.forEach((a) => {
-    paragraph(`${a.name}: ${Math.round(a.satisfaction)}% satisfied, ${a.concessions_made} concessions`, 10, true);
+    const satisfaction = a.satisfaction == null ? 'Not evaluated' : `${Math.round(a.satisfaction)}% satisfied`;
+    const concessions = a.concessions_made == null ? 'Not evaluated' : `${a.concessions_made} concessions`;
+    paragraph(`${a.name}: ${satisfaction}, ${concessions}`, 10, true);
     if (a.notes) paragraph(a.notes);
   });
 

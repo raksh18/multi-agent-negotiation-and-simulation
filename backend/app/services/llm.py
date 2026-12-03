@@ -5,10 +5,13 @@ import asyncio
 import logging
 import os
 import random
+from functools import lru_cache
+from collections.abc import Sequence
 from typing import TypeVar
 
 import instructor
 import litellm
+from instructor import Mode
 from pydantic import BaseModel
 
 log = logging.getLogger(__name__)
@@ -18,7 +21,14 @@ T = TypeVar("T", bound=BaseModel)
 # Automatically discard unsupported optional parameters.
 litellm.drop_params = True
 
-_client = instructor.from_litellm(litellm.acompletion)
+@lru_cache(maxsize=2)
+def _client_for_mode(mode: Mode):
+    """Use Instructor wrappers over the same shared LiteLLM completion function."""
+    return instructor.from_litellm(litellm.acompletion, mode=mode)
+
+
+# Keep the established mode for Gemini and other OpenAI-compatible providers.
+_client = _client_for_mode(Mode.TOOLS)
 
 _TRANSIENT = tuple(
     getattr(litellm, name)
@@ -34,24 +44,37 @@ _TRANSIENT = tuple(
 
 
 def default_model() -> str:
-    model = os.getenv("LLM_MODEL")
+    # Legacy callers may still use LLM_MODEL. Vendor Pricing remains the
+    # backward-compatible fallback, while scenario agents pass explicit models.
+    model = os.getenv("LLM_MODEL") or os.getenv("LLM_MODEL_VENDOR")
     if not model:
         raise RuntimeError(
-            "LLM_MODEL is not set. Configure it in your .env."
+            "LLM_MODEL or LLM_MODEL_VENDOR is not set. Configure a model in your .env."
         )
     return model
 
 
-def _models(primary: str | None) -> list[str]:
+def _models(
+    primary: str | None,
+    fallback_models: Sequence[str] | str | None = None,
+) -> list[str]:
     first = primary or default_model()
 
-    fallbacks = [
-        m.strip()
-        for m in os.getenv("LLM_FALLBACK_MODELS", "").split(",")
-        if m.strip()
-    ]
+    if fallback_models is None:
+        fallback_value = os.getenv("LLM_FALLBACK_MODELS", "")
+        fallbacks = [m.strip() for m in fallback_value.split(",") if m.strip()]
+    elif isinstance(fallback_models, str):
+        fallbacks = [m.strip() for m in fallback_models.split(",") if m.strip()]
+    else:
+        fallbacks = [m.strip() for m in fallback_models if m.strip()]
 
     return list(dict.fromkeys([first, *fallbacks]))
+
+
+def _mode_for_model(model: str) -> Mode:
+    # Ollama's chat-compatible endpoint supports JSON output, but tool-call
+    # support depends on the model and can return no tool call at all.
+    return Mode.JSON if model.lower().startswith("ollama_chat/") else Mode.TOOLS
 
 
 def _is_transient(exc: BaseException | None) -> bool:
@@ -97,15 +120,17 @@ async def structured_call(
     user: str,
     model: str | None = None,
     temperature: float = 0.3,
+    fallback_models: Sequence[str] | str | None = None,
 ) -> T:
 
-    attempts = max(
-        1, int(os.getenv("LLM_MAX_ATTEMPTS", "3"))
-    )
+    try:
+        attempts = min(5, max(1, int(os.getenv("LLM_MAX_ATTEMPTS", "3"))))
+    except ValueError as exc:
+        raise RuntimeError("LLM_MAX_ATTEMPTS must be an integer from 1 to 5") from exc
 
     last: BaseException | None = None
 
-    for name in _models(model):
+    for name in _models(model, fallback_models):
 
         for attempt in range(1, attempts + 1):
 
@@ -133,7 +158,8 @@ async def structured_call(
                 ):
                     kwargs["temperature"] = temperature
 
-                return await _client.chat.completions.create(
+                client = _client if _mode_for_model(name) is Mode.TOOLS else _client_for_mode(Mode.JSON)
+                return await client.chat.completions.create(
                     **kwargs
                 )
 

@@ -174,7 +174,7 @@ export default function VendorPricing() {
                 <p className="text-xs uppercase tracking-wide text-ink-soft">Vendor {index + 1}</p>
                 <h2 className="mt-1 text-lg font-semibold">{vendor.vendor_name}</h2>
               </div>
-              <span className="rounded-full bg-teal-tint px-3 py-1 text-xs text-teal">{vendor.strategy}</span>
+              <span className="rounded-full bg-teal-tint px-3 py-1 text-xs text-teal">Independent vendor</span>
             </div>
             <p className="mt-3 text-sm">Status: {statusText(vendor)}</p>
             <p className="mt-1 text-sm text-ink-soft">Round: {vendor.current_round} / {vendor.max_rounds}</p>

@@ -100,6 +100,14 @@ class HumanTurnEvent(BaseModel):
     message: str = ""
     offer: dict[str, str | int | float] | None = None
 
+    @field_validator("client_action_id")
+    @classmethod
+    def strip_client_action_id(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("client_action_id must not be blank")
+        return value
+
 
 class ClientStartEvent(BaseModel):
     type: Literal["start"]
