@@ -154,7 +154,15 @@ function LiveArena({ session }: { session: Session }) {
           )}
 
           {neg.runState === 'awaiting_human' && yourAgent && (
-            <HumanInput agentName={yourAgent.name} fields={session.offer_fields} disabled={neg.humanTurnPending} onSubmit={neg.sendHumanTurn} />
+            <HumanInput
+              key={`${yourAgent.id}-${neg.turns.length}`}
+              agentName={yourAgent.name}
+              fields={session.offer_fields}
+              disabled={neg.humanTurnPending}
+              scenarioId={session.scenario_id}
+              parameters={session.parameters}
+              onSubmit={neg.sendHumanTurn}
+            />
           )}
           <div ref={bottomRef} />
         </div>

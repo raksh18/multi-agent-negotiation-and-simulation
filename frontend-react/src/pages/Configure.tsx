@@ -39,14 +39,21 @@ function ConfigForm({ scenario }: { scenario: Scenario }) {
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (mode === 'practice' && !userAgentId) setUserAgentId(scenario.agents[0]?.id ?? null);
+    if (mode !== 'practice') return;
+    if (!scenario.agents.some((agent) => agent.id === userAgentId)) {
+      setUserAgentId(scenario.agents[0]?.id ?? null);
+    }
   }, [mode, userAgentId, scenario.agents]);
 
   const updateAgent = (id: string, patch: Partial<AgentOverride>) =>
     setAgents((prev) => prev.map((a) => (a.id === id ? { ...a, ...patch } : a)));
 
   const missing = scenario.parameters.filter((p) => p.required && !params[p.key]?.trim());
-  const canStart = missing.length === 0 && maxRounds > 0 && !submitting;
+  const canStart =
+    missing.length === 0 &&
+    maxRounds > 0 &&
+    !submitting &&
+    (mode === 'simulation' || Boolean(userAgentId));
 
   const start = async () => {
     setSubmitting(true);
@@ -62,6 +69,9 @@ function ConfigForm({ scenario }: { scenario: Scenario }) {
         if (!Number.isSafeInteger(quantity) || quantity <= 0) {
           throw new Error('Enter a valid positive whole-number quantity.');
         }
+      }
+      if (scenario.id === 'vendor-pricing' && mode === 'simulation') {
+        const quantity = Number(parameters.quantity);
         const pricingSession = await api.startVendorPricing({
           number_of_vendors: numberOfVendors,
           product: String(parameters.product ?? ''),
@@ -92,7 +102,7 @@ function ConfigForm({ scenario }: { scenario: Scenario }) {
         <p className="mt-2 max-w-2xl text-ink-soft">{scenario.description}</p>
       </div>
 
-      {scenario.id !== 'vendor-pricing' && <section>
+      {<section>
         <h2 className="mb-3 text-lg font-semibold">How do you want to run it?</h2>
         <div className="grid gap-3 sm:grid-cols-2">
           {([
@@ -129,7 +139,7 @@ function ConfigForm({ scenario }: { scenario: Scenario }) {
         </section>
       )}
 
-      {scenario.id === 'vendor-pricing' && (
+      {scenario.id === 'vendor-pricing' && mode === 'simulation' && (
         <section className="card grid max-w-xl gap-4 p-4 sm:grid-cols-2">
           <label className="text-sm font-medium">
             Number of vendors
@@ -146,7 +156,7 @@ function ConfigForm({ scenario }: { scenario: Scenario }) {
         </section>
       )}
 
-      {scenario.id !== 'vendor-pricing' && <section>
+      {(scenario.id !== 'vendor-pricing' || mode === 'practice') && <section>
         <h2 className="mb-3 text-lg font-semibold">Agents</h2>
         <div className="grid gap-4 lg:grid-cols-2">
           {scenario.agents.map((base, i) => {
@@ -210,7 +220,13 @@ function ConfigForm({ scenario }: { scenario: Scenario }) {
 
       {submitError && <ErrorBox message={submitError} />}
       <div className="flex items-center gap-3">
-        <button className="btn-primary" disabled={!canStart} onClick={start}>{submitting ? 'Starting…' : scenario.id === 'vendor-pricing' ? 'Create vendor negotiations' : 'Start negotiation'}</button>
+        <button className="btn-primary" disabled={!canStart} onClick={start}>
+          {submitting
+            ? 'Starting…'
+            : scenario.id === 'vendor-pricing' && mode === 'simulation'
+              ? 'Create vendor negotiations'
+              : 'Start negotiation'}
+        </button>
         {missing.length > 0 && <span className="text-sm text-ink-soft">Fill in: {missing.map((m) => m.label).join(', ')}</span>}
       </div>
     </div>

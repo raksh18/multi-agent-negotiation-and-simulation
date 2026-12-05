@@ -5,6 +5,8 @@ interface Props {
   agentName: string;
   fields: OfferField[];
   disabled: boolean;
+  scenarioId?: string;
+  parameters?: Record<string, string | number>;
   onSubmit: (action: Action, message: string, offer: Offer | null) => boolean;
 }
 
@@ -15,7 +17,7 @@ const ACTIONS: { value: Action; label: string }[] = [
   { value: 'reject', label: 'Reject' },
 ];
 
-export default function HumanInput({ agentName, fields, disabled, onSubmit }: Props) {
+export default function HumanInput({ agentName, fields, disabled, scenarioId, parameters = {}, onSubmit }: Props) {
   const [action, setAction] = useState<Action>('counter');
   const [message, setMessage] = useState('');
   const [values, setValues] = useState<Record<string, string>>({});
@@ -38,9 +40,43 @@ export default function HumanInput({ agentName, fields, disabled, onSubmit }: Pr
             setValidationError(`${f.label} must be a valid number.`);
             return;
           }
+          if (value < 0) {
+            setValidationError(`${f.label} cannot be negative.`);
+            return;
+          }
+          if (scenarioId === 'vendor-pricing') {
+            if (f.key === 'unit_price' && value <= 0) {
+              setValidationError('Unit price must be greater than zero.');
+              return;
+            }
+            if (['quantity', 'delivery_days', 'payment_terms_days', 'warranty_months'].includes(f.key) && !Number.isInteger(value)) {
+              setValidationError(`${f.label} must be a whole number.`);
+              return;
+            }
+            if (f.key === 'quantity') {
+              const requestedQuantity = Number(parameters.quantity);
+              if (!Number.isInteger(requestedQuantity) || value !== requestedQuantity) {
+                setValidationError(`Quantity must match the requested quantity (${requestedQuantity}).`);
+                return;
+              }
+            }
+          }
           offer[f.key] = value;
         } else {
           offer[f.key] = raw;
+        }
+      }
+      if (scenarioId === 'project-budget') {
+        const totalBudget = Number(parameters.total_budget);
+        let allocationTotal = 0;
+        for (const value of Object.values(offer)) {
+          if (typeof value === 'number') allocationTotal += value;
+        }
+        const roundedTotal = Math.round((allocationTotal + Number.EPSILON) * 100) / 100;
+        const difference = Math.round((totalBudget - roundedTotal + Number.EPSILON) * 100) / 100;
+        if (Number.isFinite(totalBudget) && Math.abs(difference) > 0.01) {
+          setValidationError(`Allocations must add up to the total budget (${totalBudget}).`);
+          return;
         }
       }
     }
@@ -53,7 +89,7 @@ export default function HumanInput({ agentName, fields, disabled, onSubmit }: Pr
     setValidationError(null);
   };
 
-  const canSend = !disabled && message.trim().length > 0;
+  const canSend = !disabled;
 
   return (
     <form className="card space-y-3 p-4" onSubmit={(e) => { e.preventDefault(); if (canSend) submit(); }}>
@@ -73,7 +109,10 @@ export default function HumanInput({ agentName, fields, disabled, onSubmit }: Pr
           {fields.map((f) => (
             <label key={f.key} className="text-xs text-ink-soft">
               {f.label}{f.unit ? ` (${f.unit})` : ''}
-              <input className="input mt-1" type={f.type === 'number' ? 'number' : 'text'} value={values[f.key] ?? ''}
+              <input className="input mt-1" type={f.type === 'number' ? 'number' : 'text'}
+                step={f.type === 'number' ? 'any' : undefined}
+                min={f.type === 'number' ? 0 : undefined}
+                value={values[f.key] ?? ''}
                 onChange={(e) => { setValues({ ...values, [f.key]: e.target.value }); setValidationError(null); }} />
             </label>
           ))}

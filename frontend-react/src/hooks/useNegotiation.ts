@@ -101,7 +101,10 @@ export function useNegotiation(sessionId: string) {
             case 'thinking':
               return { ...s, runState: 'running', thinkingAgentId: ev.agent_id, awaitingAgentId: null, error: null };
             case 'turn': {
-              const duplicate = s.turns.some((turn) => turn.timestamp === ev.turn.timestamp);
+              const duplicate = s.turns.some((turn) =>
+                turn.timestamp === ev.turn.timestamp ||
+                (ev.turn.client_action_id && turn.client_action_id === ev.turn.client_action_id),
+              );
               return {
                 ...s,
                 runState: 'running',
