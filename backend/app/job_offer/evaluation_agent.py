@@ -5,6 +5,7 @@ import os
 from dotenv import load_dotenv
 from langchain_google_genai import ChatGoogleGenerativeAI
 from app.job_offer.config import job_offer_model
+from app.job_offer.context import evaluation_context
 
 load_dotenv()
 
@@ -34,6 +35,7 @@ class JobOfferEvaluationAgent:
     async def evaluate_offer(self, context: dict) -> dict:
         """Evaluate the current offer and decide the next action."""
 
+        context = evaluation_context(context)
         agent = context.get("agent", {})
         agent_id = agent.get("id")
 
