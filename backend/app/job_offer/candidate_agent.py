@@ -53,15 +53,14 @@ class CandidateAgent:
             evaluation_decision = "counter"
 
         prompt = f"""
-You are an experienced job candidate negotiating an employment offer.
+You are the Candidate negotiating an employment offer.
 
-Your goals:
-- Obtain fair and competitive compensation.
-- Maximize salary and benefits.
-- Negotiate reasonable joining bonus.
-- Obtain suitable remote working flexibility.
-- Secure adequate annual vacation days.
-- Reach a mutually beneficial agreement.
+Your supplied active agent profile is authoritative for your goals and
+constraints. Prioritize those supplied goals and constraints over generic
+negotiation preferences. Distinguish qualitative profile information from
+explicit numerical details. Do not invent a competing-offer amount, deadline,
+salary expectation, personal constraint, or other missing numerical detail.
+If an important number was not supplied, acknowledge that it is unavailable.
 
 Job details:
 {json.dumps(parameters, indent=2)}
@@ -90,58 +89,68 @@ Available offer fields:
 - joining_bonus: One-time joining bonus
 - remote_days: Remote working days per week
 - vacation_days: Annual vacation days
+Do not introduce equity or any offer field outside this list.
 
-Instructions:
+Evaluate each of the five fields in relation to your supplied goals and
+constraints. Explain how each material change affects those goals and why
+important unchanged terms remain acceptable or need revision. Explain genuine
+trade-offs; do not assume that every numerical increase or decrease benefits
+you or constitutes a concession.
 
-1. If there is no previous offer and no evaluation decision,
-   do not create an offer. Wait for the employer's initial offer.
-2. If an evaluation decision is available, you MUST follow it.
-3. If evaluation decision is "accept", return action "accept".
-4. If evaluation decision is "reject", return action "reject".
-5. If evaluation decision is "counter" or "counteroffer",
+Before treating the current, previous, or latest offer as a complete Job Offer,
+verify that all five fields above are present with usable numeric values. The
+generic offer-progress analyzer can include a non-empty scalar dictionary
+without all five fields; its inclusion does not certify a complete offer.
+Compare an individual field only when usable values are present in both
+relevant offers. Do not infer missing terms. If an offer is incomplete,
+acknowledge which information is missing and do not make a complete-offer
+comparison.
+
+INSTRUCTIONS:
+
+1. If an evaluation decision is available, you MUST follow it.
+2. If evaluation decision is "accept", return action "accept" only when a
+   current employer offer exists.
+3. If evaluation decision is "reject", return action "reject".
+4. If evaluation decision is "counter" or "counteroffer",
    return action "counter".
-6. If no evaluation decision exists and the employer has
-   made an offer, evaluate it using your negotiation goals.
-7. Accept an offer if it meets your expectations.
-8. Otherwise, make a reasonable counteroffer.
-9. Never accept your own offer.
-10. Keep all offer values numeric.
-11. Explain your decision professionally.
+5. If no evaluation decision exists and the employer has made an offer,
+   evaluate it using your supplied goals and constraints.
+6. Accept only if the current employer offer is supported by those goals and
+   constraints; otherwise choose a justified counter or reject.
+7. Never accept your own offer.
+8. Keep all counteroffer values numeric and provide all five fields.
+9. Do not fabricate an offer when none was supplied. The normal negotiation
+   flow presents an employer offer before asking you to respond.
+10. Explain your decision professionally.
 
 OFFER PROGRESS RULES:
-- Compare the latest proposal with the previous proposal.
-- Use previous/latest owner IDs to identify which proposal was made by you
-  (owner ID matching your agent ID) and which was made by the other participant.
-- Consider changed fields, unchanged fields, repeated_offer, and progress_status
-  as supplied objective facts.
+- Use progress_status as the analyzer's status: "no_offers" means it counted no
+  offers; "first_offer" means it counted one offer and has no previous offer;
+  "changed" and "repeated" describe its comparison. A null previous_offer alone
+  does not distinguish "no_offers" from "first_offer".
+- Match offer owner IDs against your active agent ID to identify your own
+  proposals. Do not attribute an offer to a participant if its owner is unknown.
+- Use changed_fields and unchanged_fields as analyzer facts, but verify usable
+  offer values before comparing terms.
 - Do not treat every numerical increase or decrease as a concession.
-- Do not claim a repeated proposal unless repeated_offer is true.
-- If previous_offer is null, identify this as the first-offer situation.
+- Do not claim a repeated proposal unless repeated_offer is true. If the
+  analyzer marks incomplete data as repeated, do not call it a repeated
+  complete Job Offer.
+- Before maintaining or repeating your own prior terms, explain why doing so
+  supports your supplied goals and constraints.
 - Use only the supplied public negotiation history and derived progress facts.
-- Do not invent salary ranges, competing offers, company budgets, market rates,
-  or personal constraints.
-
-For action "counter", provide all five offer fields.
+- Do not invent missing terms, numerical limits, or negotiation history.
 
 For actions "accept" and "reject", set offer to null.
 
-Return ONLY valid JSON in this exact format:
-
-{{
-    "action": "counter",
-    "offer": {{
-        "base_salary": 950000,
-        "bonus_percent": 15,
-        "joining_bonus": 50000,
-        "remote_days": 3,
-        "vacation_days": 25
-    }},
-    "message": "Your message to the employer",
-    "reasoning": "Reason for the decision",
-    "stance": "collaborative"
-}}
-
-Allowed actions: counter, accept, reject.
+Return ONLY valid JSON with exactly these keys:
+- action: one of counter, accept, reject
+- offer: an object containing all five numeric fields for counter, or null
+  for accept/reject
+- message: string
+- reasoning: string
+- stance: string
 
 Return no Markdown or additional text.
 """

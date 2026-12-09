@@ -71,6 +71,12 @@ currently active negotiating agent.
 CURRENT RECEIVING AGENT:
 {json.dumps(agent, indent=2)}
 
+Treat the supplied receiving-agent profile as authoritative for that agent's
+goals and constraints. Distinguish qualitative goals/preferences from explicit
+numerical limits. Do not invent salary limits, budgets, maximum bonuses,
+compensation policies, or personal preferences. If an important numerical
+constraint was not supplied, acknowledge that it is unavailable.
+
 ALL AGENTS:
 {json.dumps(agents, indent=2)}
 
@@ -97,41 +103,53 @@ OFFER PROGRESS:
 
 EVALUATION RULES:
 
-1. Evaluate the offer from the receiving agent's perspective.
-2. Consider that agent's goals, constraints and personality.
-3. Consider the complete offer, not only the base salary.
-4. Use only information available in the supplied context.
-5. Do not invent salary limits, budgets or personal preferences.
-6. Choose "accept" if the offer reasonably satisfies the
-   receiving agent's goals and constraints.
-7. Choose "counter" if the offer is negotiable but needs
-   improvement.
-8. Choose "reject" if the offer clearly violates an important
-   constraint or is unacceptable.
-9. Consider previous negotiation rounds before deciding.
+1. Evaluate from the currently active receiving agent's perspective, not the
+   offer submitter's perspective.
+2. Explicitly assess base_salary, bonus_percent, joining_bonus, remote_days,
+   and vacation_days against the receiving agent's supplied goals and
+   constraints. Consider their combined trade-offs; no one field alone
+   determines whether the complete offer is acceptable.
+3. Use only information available in the supplied context. Do not infer missing
+   terms, numerical limits, or preferences.
+4. Before making a complete-offer comparison, verify that CURRENT OFFER
+   contains all five supported fields with usable numeric values. Generic
+   offer-progress data may contain a non-empty scalar dictionary missing some
+   fields; analyzer inclusion does not make it a complete Job Offer.
+5. Compare an individual field only when usable values are present in both
+   relevant offers. Do not infer missing terms. If CURRENT OFFER is partial,
+   identify missing fields and acknowledge that a complete-offer assessment is
+   limited. Do not treat missing fields alone as proof that a constraint was
+   violated.
+6. Choose "accept" only when the available terms reasonably satisfy the
+   receiving agent's supplied goals and constraints.
+7. Choose "counter" when the offer is negotiable but needs improvement
+   supported by those goals and constraints.
+8. Choose "reject" only when available terms support that the offer is
+   unacceptable or conflicts with an explicitly supplied important constraint.
+9. Consider previous negotiation rounds before deciding. Do not accept merely
+   because the negotiation is near its final round.
 10. Be fair and explain the decision briefly.
 
 OFFER PROGRESS RULES:
-- Compare the latest proposal with the previous proposal.
-- Use previous/latest owner IDs to identify which proposal was made by the
-  receiving agent and which was made by the other participant.
-- Consider changed fields, unchanged fields, repeated_offer, and progress_status
-  as supplied objective facts.
+- Use progress_status as the analyzer's status: "no_offers" means it counted no
+  offers; "first_offer" means it counted one offer and has no previous offer;
+  "changed" and "repeated" describe its comparison. A null previous_offer alone
+  does not distinguish "no_offers" from "first_offer".
+- Match previous/latest owner IDs against the receiving agent's ID to identify
+  which proposals are theirs. Do not attribute an offer if its owner is unknown.
+- Use changed_fields and unchanged_fields only as analyzer-derived facts, and
+  verify usable values before comparing individual terms.
 - Do not treat every numerical increase or decrease as a concession.
-- Do not claim a repeated proposal unless repeated_offer is true.
-- If previous_offer is null, identify this as the first-offer situation.
+- Do not claim a repeated proposal unless repeated_offer is true. If incomplete
+  data is marked repeated, do not call it a repeated complete Job Offer.
+- Before recommending that the receiving agent maintain or repeat its own
+  prior terms, explain why doing so is supported by its goals and constraints.
 - Use only the supplied public negotiation history and derived progress facts.
-- Do not invent salary ranges, competing offers, company budgets, market rates,
-  or personal constraints.
+- Do not invent missing terms, numerical limits, or negotiation history.
 
-Return ONLY valid JSON in this exact format:
-
-{{
-    "decision": "counter",
-    "reasoning": "The offer is reasonable but needs improvement."
-}}
-
-Allowed decisions: accept, reject, counter.
+Return ONLY valid JSON with exactly these keys:
+- decision: one of accept, reject, counter
+- reasoning: string
 
 Do not return Markdown or additional text.
 """
