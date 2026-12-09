@@ -1,16 +1,27 @@
 """Schemas for the Project Budget Allocation module."""
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+
+
+def _reject_boolean_amount(value: Any) -> Any:
+    if isinstance(value, bool):
+        raise ValueError("Boolean values are not valid monetary amounts")
+    return value
+
+
+BudgetAmount = Annotated[float, BeforeValidator(_reject_boolean_amount)]
+BudgetOfferValue = Annotated[float | str, BeforeValidator(_reject_boolean_amount)]
+BudgetOffer = dict[str, BudgetAmount]
 
 
 class CategoryRule(BaseModel):
     """A budget category and its optional spending limits."""
     name: str = Field(min_length=1)
-    min_amount: float = Field(default=0, ge=0)
-    max_amount: float | None = Field(default=None, ge=0)
+    min_amount: BudgetAmount = Field(default=0, ge=0)
+    max_amount: BudgetAmount | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def _max_not_below_min(self) -> "CategoryRule":
@@ -20,7 +31,7 @@ class CategoryRule(BaseModel):
 
 
 class BudgetRequest(BaseModel):
-    total_budget: float = Field(gt=0)
+    total_budget: BudgetAmount = Field(gt=0)
     project_requirements: str = Field(min_length=10)
     # If omitted, the agent derives categories from the requirements.
     categories: list[CategoryRule] | None = None
@@ -28,7 +39,7 @@ class BudgetRequest(BaseModel):
 
 class CategoryAllocation(BaseModel):
     category: str
-    amount: float = Field(ge=0)
+    amount: BudgetAmount = Field(ge=0)
     reasoning: str
 
 
@@ -42,21 +53,21 @@ class BudgetAllocation(BaseModel):
 class ValidationResult(BaseModel):
     valid: bool
     errors: list[str]
-    total_allocated: float
-    difference: float  # total_budget - total_allocated
+    total_allocated: BudgetAmount
+    difference: BudgetAmount  # total_budget - total_allocated
 
 
 class BudgetAllocationResponse(BaseModel):
     allocation: BudgetAllocation
     validation: ValidationResult
     attempts: int
-    offer: dict[str, float]               # category -> amount; same shape the Arena uses for offers
-    percent_of_total: dict[str, float]
+    offer: BudgetOffer                    # category -> amount; same shape the Arena uses for offers
+    percent_of_total: dict[str, BudgetAmount]
 
 
 class ValidateRequest(BaseModel):
-    total_budget: float = Field(gt=0)
-    offer: dict[str, float]
+    total_budget: BudgetAmount = Field(gt=0)
+    offer: BudgetOffer
     categories: list[CategoryRule] | None = None
 
 
@@ -65,11 +76,13 @@ Action = Literal["offer", "counter", "accept", "reject"]
 
 
 class AgentTurn(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
     action: Action
     message: str = Field(min_length=1)
     reasoning: str
     stance: str                           # e.g. firm / flexible / conceding / accepting / rejecting
-    offer: dict[str, float] | None = None
+    offer: BudgetOffer | None = None
 
 
 class HistoryItem(BaseModel):
@@ -78,10 +91,7 @@ class HistoryItem(BaseModel):
     agent_name: str
     action: Action
     message: str
-    offer: dict[str, float] | None = None
-
-
-BudgetOfferValue = float | str
+    offer: BudgetOffer | None = None
 
 
 class OfferFieldChange(BaseModel):
@@ -105,13 +115,13 @@ class BudgetOfferProgress(BaseModel):
 
 
 class BudgetContext(BaseModel):
-    total_budget: float = Field(gt=0)
+    total_budget: BudgetAmount = Field(gt=0)
     project_requirements: str
     categories: list[CategoryRule] = Field(default_factory=list)  # empty = free-form first offer
     round: int
     max_rounds: int
     history: list[HistoryItem] = Field(default_factory=list)
-    last_offer: dict[str, float] | None = None
+    last_offer: BudgetOffer | None = None
     offer_progress: BudgetOfferProgress | None = None
 
 

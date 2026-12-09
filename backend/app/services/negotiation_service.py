@@ -36,6 +36,10 @@ def start_frontend_negotiation(data):
     if len({agent["name"].strip().casefold() for agent in overrides}) != len(overrides):
         raise ValueError("Agent names must be unique")
 
+    if data.scenario_id == "job-offer":
+        overrides_by_id = {agent["id"]: agent for agent in overrides}
+        overrides = [overrides_by_id[agent["id"]] for agent in scenario["agents"]]
+
     required = {item["key"] for item in scenario["parameters"] if item["required"]}
     missing = sorted(key for key in required if key not in data.parameters or str(data.parameters[key]).strip() == "")
     if missing:

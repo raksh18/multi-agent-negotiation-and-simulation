@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from app.integrations.agents import configure_agents
 from app.orchestrator.agent import AgentTurnError, OrchestratorAgent
-from app.routers.websocket import _session_drivers
+from app.routers.websocket import _session_drivers, _validate_ai_turn
 from app.services import negotiation_service
 from main import app
 
@@ -58,6 +58,43 @@ def create_session(client, **updates):
     return response.json()["session_id"]
 
 
+def scenario_start_body(client, scenario_id, mode="simulation", user_agent_id=None):
+    scenario = client.get(f"/api/scenarios/{scenario_id}").json()
+    parameters = {
+        definition["key"]: (
+            500000 if definition["type"] == "number" else "Test context"
+        )
+        for definition in scenario["parameters"]
+        if definition["required"]
+    }
+    return {
+        "scenario_id": scenario_id,
+        "mode": mode,
+        "user_agent_id": user_agent_id,
+        "max_rounds": scenario["default_max_rounds"],
+        "parameters": parameters,
+        "agents": [
+            {
+                "id": agent["id"],
+                "name": agent["name"],
+                "goals": agent["goals"],
+                "personality": agent["personality"],
+            }
+            for agent in scenario["agents"]
+        ],
+    }
+
+
+def valid_vendor_turn(action, offer, message):
+    return {
+        "action": action,
+        "offer": offer,
+        "message": message,
+        "reasoning": "The action follows the negotiation context.",
+        "stance": "neutral",
+    }
+
+
 def test_scenario_routes_and_missing_scenario(client):
     scenarios = client.get("/api/scenarios")
     assert scenarios.status_code == 200
@@ -70,6 +107,27 @@ def test_scenario_routes_and_missing_scenario(client):
     })
     assert budget_check.status_code == 200
     assert budget_check.json()["valid"] is True
+
+
+@pytest.mark.parametrize("amount", [True, False])
+def test_budget_validate_endpoint_rejects_boolean_amounts(client, amount):
+    response = client.post("/api/budget/validate", json={
+        "total_budget": 1,
+        "offer": {"development": amount},
+    })
+
+    assert response.status_code == 422
+
+
+def test_budget_validate_endpoint_accepts_integer_and_float_amounts(client):
+    response = client.post("/api/budget/validate", json={
+        "total_budget": 10.5,
+        "offer": {"development": 5, "operations": 5.5},
+    })
+
+    assert response.status_code == 200
+    assert response.json()["valid"] is True
+    assert response.json()["total_allocated"] == 10.5
 
 
 def test_create_session_roundtrips_frontend_session_and_transcript(client):
@@ -98,6 +156,77 @@ def test_all_scenarios_accept_their_declared_required_parameters(client, scenari
         "max_rounds": scenario["default_max_rounds"], "parameters": parameters, "agents": agents,
     })
     assert response.status_code == 200, response.text
+
+
+def test_job_offer_creation_keeps_employer_first_for_normal_request(client):
+    body = scenario_start_body(client, "job-offer")
+    response = client.post("/api/negotiations", json=body)
+
+    assert response.status_code == 200, response.text
+    session_id = response.json()["session_id"]
+    state = negotiation_service.orchestrator.get_negotiation(session_id)
+
+    assert [agent["id"] for agent in state["agents"]] == ["employer", "candidate"]
+    assert negotiation_service.orchestrator.get_current_turn(session_id)["id"] == "employer"
+
+
+def test_job_offer_creation_canonicalizes_candidate_first_and_preserves_profiles(client):
+    base_agents = {
+        agent["id"]: agent
+        for agent in client.get("/api/scenarios/job-offer").json()["agents"]
+    }
+    body = scenario_start_body(
+        client,
+        "job-offer",
+        mode="practice",
+        user_agent_id="candidate",
+    )
+    candidate = next(agent for agent in body["agents"] if agent["id"] == "candidate")
+    candidate.update({
+        "name": "Custom Candidate",
+        "goals": ["Prioritize the supplied candidate goal"],
+        "personality": "aggressive",
+    })
+    body["agents"].reverse()
+
+    response = client.post("/api/negotiations", json=body)
+
+    assert response.status_code == 200, response.text
+    session_id = response.json()["session_id"]
+    state = negotiation_service.orchestrator.get_negotiation(session_id)
+    employer, stored_candidate = state["agents"]
+
+    assert [agent["id"] for agent in state["agents"]] == ["employer", "candidate"]
+    assert negotiation_service.orchestrator.get_current_turn(session_id)["id"] == "employer"
+    assert employer["name"] == base_agents["employer"]["name"]
+    assert employer["role"] == "Employer"
+    assert employer["goals"] == base_agents["employer"]["goals"]
+    assert employer["constraints"] == base_agents["employer"]["constraints"]
+    assert employer["personality"] == base_agents["employer"]["personality"]
+    assert stored_candidate["name"] == "Custom Candidate"
+    assert stored_candidate["role"] == "Job candidate"
+    assert stored_candidate["goals"] == ["Prioritize the supplied candidate goal"]
+    assert stored_candidate["constraints"] == base_agents["candidate"]["constraints"]
+    assert stored_candidate["personality"] == "aggressive"
+    assert stored_candidate["type"] == "human"
+    assert stored_candidate["is_human"] is True
+    assert state["user_agent_id"] == "candidate"
+
+
+@pytest.mark.parametrize("scenario_id", ["vendor-pricing", "project-budget"])
+def test_other_scenarios_preserve_submitted_agent_order(client, scenario_id):
+    body = scenario_start_body(client, scenario_id)
+    body["agents"].reverse()
+    requested_order = [agent["id"] for agent in body["agents"]]
+
+    response = client.post("/api/negotiations", json=body)
+
+    assert response.status_code == 200, response.text
+    session_id = response.json()["session_id"]
+    state = negotiation_service.orchestrator.get_negotiation(session_id)
+
+    assert [agent["id"] for agent in state["agents"]] == requested_order
+    assert negotiation_service.orchestrator.get_current_turn(session_id)["id"] == requested_order[0]
 
 
 @pytest.mark.parametrize("body,detail", [
@@ -296,12 +425,16 @@ def test_websocket_simulation_uses_injected_reasoning_agent(client):
     class StubReasoner:
         async def generate_turn(self, context):
             if context["agent"]["id"] == "buyer":
-                return {"action": "offer", "offer": TEST_VENDOR_OFFER.copy(), "message": "Test proposal"}
-            return {"action": "accept", "offer": None, "message": "Test acceptance"}
+                return valid_vendor_turn(
+                    "offer",
+                    TEST_VENDOR_OFFER.copy(),
+                    "Test proposal",
+                )
+            return valid_vendor_turn("accept", None, "Test acceptance")
 
     class StubEvaluator:
         async def evaluate_offer(self, context):
-            return {"decision": "accept"}
+            return {"decision": "accept", "reasoning": "The terms are suitable."}
 
     configure_agents(reasoning_agent=StubReasoner(), evaluation_agent=StubEvaluator())
     session_id = create_session(client)
@@ -321,7 +454,11 @@ def test_websocket_simulation_uses_injected_reasoning_agent(client):
 def test_ai_turn_waits_for_evaluator_instead_of_inventing_decision(client):
     class StubReasoner:
         async def generate_turn(self, context):
-            return {"action": "offer", "offer": TEST_VENDOR_OFFER.copy(), "message": "Test proposal"}
+            return valid_vendor_turn(
+                "offer",
+                TEST_VENDOR_OFFER.copy(),
+                "Test proposal",
+            )
 
     configure_agents(reasoning_agent=StubReasoner())
     session_id = create_session(client)
@@ -340,14 +477,22 @@ def test_evaluator_data_is_used_without_fabricating_report_metrics(client):
     class StubReasoner:
         async def generate_turn(self, context):
             if context["agent"]["id"] == "vendor":
-                return {"action": "accept", "message": "Test acceptance"}
-            return {"action": "offer", "offer": TEST_VENDOR_OFFER.copy(), "message": "Test proposal"}
+                return valid_vendor_turn("accept", None, "Test acceptance")
+            return valid_vendor_turn(
+                "offer",
+                TEST_VENDOR_OFFER.copy(),
+                "Test proposal",
+            )
 
     class StubEvaluator:
         async def evaluate_offer(self, context):
             assert context["current_offer"] == TEST_VENDOR_OFFER
             return {
                 "decision": "accept",
+                "reasoning": "The terms are suitable.",
+                "message": "The offer is accepted.",
+                "stance": "positive",
+                "offer": None,
                 "agents": {
                     "buyer": {"satisfaction": 80, "concessions_made": 1, "notes": "Evaluator result"},
                     "vendor": {"satisfaction": None, "concessions_made": None, "notes": None},
@@ -372,6 +517,97 @@ def test_evaluator_data_is_used_without_fabricating_report_metrics(client):
     assert report["agents"][0]["satisfaction"] == 80
     assert report["agents"][1]["satisfaction"] is None
     assert report["concession_timeline"][0]["label"] == "Unit price"
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"action": "offer", "offer": TEST_VENDOR_OFFER, "message": "Proposal"},
+        {
+            "action": "accept",
+            "offer": None,
+            "message": "Accepted",
+            "reasoning": "The offer satisfies the goals.",
+            "stance": "positive",
+            "extra": True,
+        },
+        {
+            "action": "accept",
+            "offer": None,
+            "message": 3,
+            "reasoning": "The offer satisfies the goals.",
+            "stance": "positive",
+        },
+        {
+            "action": "accept",
+            "offer": TEST_VENDOR_OFFER,
+            "message": "Accepted",
+            "reasoning": "The offer satisfies the goals.",
+            "stance": "positive",
+        },
+    ],
+)
+def test_common_ai_turn_boundary_rejects_malformed_response(response):
+    with pytest.raises(ValueError):
+        _validate_ai_turn(response)
+
+
+def test_common_ai_turn_boundary_normalizes_counteroffer_alias():
+    response = _validate_ai_turn(valid_vendor_turn(
+        "counteroffer",
+        TEST_VENDOR_OFFER.copy(),
+        "A revised proposal.",
+    ))
+    assert response["action"] == "counter"
+
+
+def test_failed_reasoning_action_does_not_commit_evaluation_metrics(client):
+    class StubReasoner:
+        async def generate_turn(self, context):
+            if context["agent"]["id"] == "buyer":
+                return valid_vendor_turn(
+                    "offer",
+                    TEST_VENDOR_OFFER.copy(),
+                    "Test proposal",
+                )
+            return valid_vendor_turn("reject", None, "Rejecting for this test.")
+
+    class StubEvaluator:
+        async def evaluate_offer(self, context):
+            return {
+                "decision": "accept",
+                "reasoning": "The terms are suitable.",
+                "message": "The offer is accepted.",
+                "stance": "positive",
+                "offer": None,
+                "agents": {
+                    "buyer": {
+                        "satisfaction": 80,
+                        "concessions_made": 1,
+                        "notes": None,
+                    },
+                    "vendor": {
+                        "satisfaction": None,
+                        "concessions_made": None,
+                        "notes": None,
+                    },
+                },
+                "concession_timeline": [],
+            }
+
+    configure_agents(reasoning_agent=StubReasoner(), evaluation_agent=StubEvaluator())
+    session_id = create_session(client)
+    with client.websocket_connect(f"/ws/negotiations/{session_id}") as socket:
+        socket.send_json({"type": "start"})
+        while True:
+            event = socket.receive_json()
+            if event["type"] == "error":
+                assert "conflicts with Offer Evaluation Agent decision" in event["message"]
+                break
+
+    state = negotiation_service.orchestrator.get_negotiation(session_id)
+    assert len(state["history"]) == 1
+    assert state["evaluation"] is None
 
 
 def test_websocket_invalid_session_and_start_event(client):
