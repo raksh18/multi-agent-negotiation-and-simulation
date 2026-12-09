@@ -28,6 +28,13 @@ class VendorPricingAgentAdapter:
             for participant in safe.get("agents", [])
         ]
 
+        safe["history"] = [
+            {key: value for key, value in event.items() if key != "reasoning"}
+            if isinstance(event, dict)
+            else event
+            for event in safe.get("history", [])
+        ]
+
         # Keep both aliases consumed by current adapters and the PR prompt.
         if "offer_evaluation" not in safe:
             safe["offer_evaluation"] = safe.get("evaluation")

@@ -313,12 +313,36 @@ def test_adapter_filters_other_agents_private_context():
             {"id": "buyer", "name": "Buyer", "goals": ["private buyer goal"]},
             {"id": "vendor-1", "name": "Vendor", "constraints": ["private vendor constraint"]},
         ],
+        "history": [{
+            "round": 1,
+            "agent": "Buyer",
+            "agent_id": "buyer",
+            "action": "offer",
+            "offer": {"unit_price": 100, "quantity": 10},
+            "message": "Here is our proposal",
+            "reasoning": "private buyer reasoning",
+            "stance": "neutral",
+            "timestamp": "2026-12-09T00:00:00Z",
+            "client_action_id": "action-1",
+        }],
         "evaluation": {"decision": "counter"},
     }
     routed = asyncio.run(adapter.generate_turn(context))
     assert routed["agent"]["constraints"] == ["own constraint"]
     assert all("goals" not in agent and "constraints" not in agent for agent in routed["agents"])
     assert routed["offer_evaluation"] == {"decision": "counter"}
+    assert routed["history"] == [{
+        "round": 1,
+        "agent": "Buyer",
+        "agent_id": "buyer",
+        "action": "offer",
+        "offer": {"unit_price": 100, "quantity": 10},
+        "message": "Here is our proposal",
+        "stance": "neutral",
+        "timestamp": "2026-12-09T00:00:00Z",
+        "client_action_id": "action-1",
+    }]
+    assert context["history"][0]["reasoning"] == "private buyer reasoning"
 
 
 def test_llm_agent_validates_mocked_reasoning_and_evaluation_outputs(monkeypatch):
