@@ -92,6 +92,9 @@ MAXIMUM ROUNDS:
 NEGOTIATION HISTORY:
 {json.dumps(history, indent=2)}
 
+OFFER PROGRESS:
+{json.dumps(context.get("offer_progress", {}), indent=2)}
+
 EVALUATION RULES:
 
 1. Evaluate the offer from the receiving agent's perspective.
@@ -107,6 +110,19 @@ EVALUATION RULES:
    constraint or is unacceptable.
 9. Consider previous negotiation rounds before deciding.
 10. Be fair and explain the decision briefly.
+
+OFFER PROGRESS RULES:
+- Compare the latest proposal with the previous proposal.
+- Use previous/latest owner IDs to identify which proposal was made by the
+  receiving agent and which was made by the other participant.
+- Consider changed fields, unchanged fields, repeated_offer, and progress_status
+  as supplied objective facts.
+- Do not treat every numerical increase or decrease as a concession.
+- Do not claim a repeated proposal unless repeated_offer is true.
+- If previous_offer is null, identify this as the first-offer situation.
+- Use only the supplied public negotiation history and derived progress facts.
+- Do not invent salary ranges, competing offers, company budgets, market rates,
+  or personal constraints.
 
 Return ONLY valid JSON in this exact format:
 

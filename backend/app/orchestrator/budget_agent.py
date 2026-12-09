@@ -110,6 +110,51 @@ class BudgetAgent:
             for h in ctx.history
         ) or "(No previous messages)"
 
+        progress = ctx.offer_progress
+        if progress is None:
+            offer_progress = (
+                "OFFER PROGRESS:\n"
+                "Analysis unavailable. "
+                + (
+                    "No prior offer exists; this is the first offer."
+                    if ctx.last_offer is None
+                    else f"Latest offer: {ctx.last_offer}; owner not recorded."
+                )
+            )
+        else:
+            previous_offer = (
+                f"{progress.previous_offer} "
+                f"(owner: {progress.previous_offer_owner or 'not recorded'}; "
+                f"ID: {progress.previous_offer_owner_id or 'not recorded'})"
+                if progress.previous_offer is not None
+                else "none (no prior offer; this is the first offer)"
+            )
+            latest_offer = (
+                f"{progress.latest_offer} "
+                f"(owner: {progress.latest_offer_owner or 'not recorded'}; "
+                f"ID: {progress.latest_offer_owner_id or 'not recorded'})"
+                if progress.latest_offer is not None
+                else "none"
+            )
+            changed_fields = {
+                name: change.model_dump()
+                for name, change in progress.changed_fields.items()
+            }
+            offer_progress = "\n".join([
+                f"VALID OFFERS ANALYZED: {progress.offer_count}",
+                f"INVALID OFFER EVENTS IGNORED: {progress.invalid_offer_count}",
+                f"PREVIOUS OFFER: {previous_offer}",
+                f"LATEST OFFER: {latest_offer}",
+                f"CHANGED FIELDS: {changed_fields or 'none'}",
+                f"UNCHANGED FIELDS: {progress.unchanged_fields or 'none'}",
+                f"REPEATED EARLIER PROPOSAL: {progress.repeated_offer}",
+                f"PROGRESS STATUS: {progress.progress_status}",
+                "Use these derived facts when deciding your next action. "
+                "A numerical increase or decrease is not automatically a concession. "
+                "Claim an offer is repeated only when REPEATED EARLIER PROPOSAL is True.",
+            ])
+            offer_progress = "OFFER PROGRESS:\n" + offer_progress
+
         parts = [
             f"TOTAL BUDGET: {ctx.total_budget}",
             f"PROJECT REQUIREMENTS:\n{ctx.project_requirements}",
@@ -117,6 +162,7 @@ class BudgetAgent:
             f"CURRENT ROUND: {ctx.round} of {ctx.max_rounds}",
             f"NEGOTIATION HISTORY:\n{history}",
             f"LAST OFFER:\n{ctx.last_offer}",
+            offer_progress,
             (
                 "YOUR TASK:\n"
                 "Generate a complete budget allocation using exactly "

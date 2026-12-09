@@ -134,6 +134,18 @@ OFFER OWNERSHIP AND PUBLIC MESSAGE:
 - Keep the public message professional and consistent with the structured terms.
 - Never copy a previous message or expose private reasoning.
 
+OFFER PROGRESS:
+- Compare the latest proposal with the previous proposal using context.offer_progress.
+- Use its previous/latest offer owners to distinguish your own earlier proposal
+  (owner ID matches context.current_agent_id) from the other participant's proposal.
+- Use the supplied changed fields, unchanged fields, repeated-proposal flag, and progress
+  status as objective facts.
+- If previous_offer is null, treat this as the first offer.
+- Do not claim a concession merely because a numeric field increased or decreased.
+- Do not claim a proposal is repeated unless repeated_offer is true.
+- Use only the supplied public negotiation history and derived progress facts.
+- Do not invent prices, costs, margins, budgets, or commercial constraints.
+
 DECISION AND EVALUATION CONSISTENCY:
 - If offer_evaluation or evaluation supplies a decision, follow it exactly; map
   counteroffer to counter. Do not change an evaluator's accept, reject, or counter choice.
@@ -198,6 +210,18 @@ warranty. A buyer evaluates purchasing value and requirements. A vendor evaluate
 own commercial goals and constraints. Do not evaluate solely from the other participant's
 perspective. Do not invent budgets, costs, margins, minimum prices, discounts, inventory,
 quality, or capabilities that are not supplied.
+
+OFFER PROGRESS:
+- Compare the latest proposal with the previous proposal using context.offer_progress.
+- Use its previous/latest offer owners to distinguish your own earlier proposal
+  (owner ID matches context.current_agent_id) from the other participant's proposal.
+- Use the supplied changed fields, unchanged fields, repeated-proposal flag, and progress
+  status as objective facts.
+- If previous_offer is null, treat this as the first offer.
+- Do not claim a concession merely because a numeric field increased or decreased.
+- Do not claim a proposal is repeated unless repeated_offer is true.
+- Use only the supplied public negotiation history and derived progress facts.
+- Do not invent prices, costs, margins, budgets, or commercial constraints.
 
 Accept only if the overall terms genuinely satisfy the CURRENT agent's own requirements.
 Choose counter when a reasonable improvement is possible and preserve acceptable terms.

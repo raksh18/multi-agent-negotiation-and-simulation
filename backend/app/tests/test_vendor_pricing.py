@@ -1,4 +1,5 @@
 import asyncio
+from copy import deepcopy
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,8 +14,14 @@ from app.integrations.llm_agent import (
 )
 from app.integrations.vendor_pricing_adapter import VendorPricingAgentAdapter
 from app.orchestrator.agent import OrchestratorAgent
+from app.orchestrator.history_manager import HistoryManager
 from app.routers import websocket
-from app.schemas.vendor_pricing import VendorPricingStartRequest, validate_vendor_pricing_offer
+from app.schemas.vendor_pricing import (
+    VendorPricingContext,
+    VendorPricingOfferProgress,
+    VendorPricingStartRequest,
+    validate_vendor_pricing_offer,
+)
 from app.services import negotiation_service, vendor_pricing_service
 from main import app
 
@@ -343,6 +350,238 @@ def test_adapter_filters_other_agents_private_context():
         "client_action_id": "action-1",
     }]
     assert context["history"][0]["reasoning"] == "private buyer reasoning"
+
+
+def test_adapter_derives_public_offer_progress_for_reasoning_and_evaluation():
+    class StubAgent:
+        def __init__(self):
+            self.contexts = []
+
+        async def generate_turn(self, context):
+            self.contexts.append(context)
+            return context
+
+        async def evaluate_offer(self, context):
+            self.contexts.append(context)
+            return context
+
+    history = []
+    manager = HistoryManager()
+    manager.add_event(
+        {"current_round": 1, "history": history},
+        agent="Procurement Manager",
+        agent_id="buyer",
+        action="offer",
+        offer={
+            "unit_price": 100,
+            "quantity": 50,
+            "delivery_days": 10,
+            "payment_terms_days": 30,
+            "warranty_months": 12,
+        },
+        message="Initial proposal",
+        reasoning="PRIVATE_BUYER_REASONING",
+    )
+    manager.add_event(
+        {"current_round": 2, "history": history},
+        agent="Vendor",
+        agent_id="vendor-1",
+        action="counteroffer",
+        offer={
+            "unit_price": 95,
+            "quantity": 50,
+            "delivery_days": 12,
+            "payment_terms_days": 30,
+            "warranty_months": 12,
+        },
+        message="Counterproposal",
+        reasoning="PRIVATE_VENDOR_REASONING",
+    )
+    context = {
+        "agent": {
+            "id": "vendor-1",
+            "private_context": "ACTIVE_AGENT_PRIVATE_CONTEXT",
+        },
+        "agents": [
+            {"id": "buyer", "name": "Buyer", "goals": ["PRIVATE_BUYER_GOAL"]},
+            {"id": "vendor-1", "name": "Vendor", "goals": ["own goal"]},
+        ],
+        "history": history,
+        "offer_fields": [{"key": key} for key in valid_offer()],
+    }
+    original = deepcopy(context)
+    agent = StubAgent()
+    adapter = VendorPricingAgentAdapter(agent)
+
+    routed = asyncio.run(adapter.generate_turn(context))
+    evaluated = asyncio.run(adapter.evaluate_offer(context))
+
+    progress = routed["offer_progress"]
+    typed_context = VendorPricingContext.model_validate(routed)
+    assert isinstance(typed_context.offer_progress, VendorPricingOfferProgress)
+    assert progress["offer_count"] == 2
+    assert progress["invalid_offer_count"] == 0
+    assert progress["previous_offer_owner_id"] == "buyer"
+    assert progress["previous_offer_owner"] == "Procurement Manager"
+    assert progress["latest_offer_owner_id"] == "vendor-1"
+    assert progress["latest_offer_owner"] == "Vendor"
+    assert progress["changed_fields"] == {
+        "unit_price": {"previous": 100, "current": 95},
+        "delivery_days": {"previous": 10, "current": 12},
+    }
+    assert progress["unchanged_fields"] == [
+        "payment_terms_days",
+        "quantity",
+        "warranty_months",
+    ]
+    assert progress["repeated_offer"] is False
+    assert progress["progress_status"] == "changed"
+    assert evaluated["offer_progress"] == progress
+    assert "reasoning" not in routed["history"][0]
+    assert "reasoning" not in routed["history"][1]
+    assert "PRIVATE_BUYER_REASONING" not in str(routed["offer_progress"])
+    assert "PRIVATE_VENDOR_REASONING" not in str(routed["offer_progress"])
+    assert "PRIVATE_BUYER_GOAL" not in str(routed["agents"])
+    assert "PRIVATE_VENDOR_REASONING" not in str(agent.contexts)
+    assert agent.contexts[0]["offer_progress"] == agent.contexts[1]["offer_progress"]
+    assert context == original
+
+
+def test_adapter_marks_first_and_repeated_vendor_proposals():
+    adapter = VendorPricingAgentAdapter(VendorPricingNegotiationAgent())
+    first = adapter._context({
+        "agent": {"id": "vendor-1"},
+        "history": [{
+            "action": "offer",
+            "agent": "Vendor",
+            "agent_id": "vendor-1",
+            "offer": valid_offer(),
+        }],
+    })
+    repeated = adapter._context({
+        "agent": {"id": "vendor-1"},
+        "history": [
+            {
+                "action": "offer",
+                "agent": "Vendor",
+                "agent_id": "vendor-1",
+                "offer": valid_offer(),
+            },
+            {
+                "action": "counteroffer",
+                "agent": "Buyer",
+                "agent_id": "buyer",
+                "offer": {**valid_offer(), "unit_price": 110},
+            },
+            {
+                "action": "counteroffer",
+                "agent": "Vendor",
+                "agent_id": "vendor-1",
+                "offer": {**valid_offer(), "unit_price": 100},
+            },
+        ],
+    })
+
+    assert first["offer_progress"]["progress_status"] == "first_offer"
+    assert first["offer_progress"]["previous_offer"] is None
+    assert first["offer_progress"]["latest_offer_owner_id"] == "vendor-1"
+    assert repeated["offer_progress"]["repeated_offer"] is True
+    assert repeated["offer_progress"]["progress_status"] == "repeated"
+    assert repeated["offer_progress"]["previous_offer_owner_id"] == "buyer"
+    assert repeated["offer_progress"]["latest_offer_owner_id"] == "vendor-1"
+
+
+@pytest.mark.parametrize(
+    "history",
+    [None, 42, "not a history", [None, {"action": "offer", "offer": []}]],
+)
+def test_adapter_handles_missing_or_malformed_history(history):
+    adapter = VendorPricingAgentAdapter(VendorPricingNegotiationAgent())
+    context = {"agent": {"id": "vendor-1"}, "history": history}
+
+    routed = adapter._context(context)
+
+    assert routed["history"] == (history if isinstance(history, list) else [])
+    assert routed["offer_progress"]["offer_count"] == 0
+    assert routed["offer_progress"]["progress_status"] == "no_offers"
+    if isinstance(history, list) and history:
+        assert routed["offer_progress"]["invalid_offer_count"] == 1
+    assert context["history"] == history
+
+
+def test_vendor_reasoning_and_evaluation_prompts_use_derived_offer_progress(monkeypatch):
+    import app.integrations.llm_agent as llm_agent
+
+    monkeypatch.setenv("LLM_MODEL_VENDOR", "ollama_chat/qwen2.5:3b-instruct")
+    monkeypatch.setenv("LLM_FALLBACK_MODELS_VENDOR", "")
+    calls = []
+
+    async def fake_structured_call(
+        response_model,
+        system,
+        user,
+        model=None,
+        temperature=0.3,
+        fallback_models=None,
+    ):
+        calls.append((response_model, system, user, model, fallback_models))
+        if response_model is VendorPricingEvaluationResponse:
+            return response_model.model_validate({
+                "decision": "accept",
+                "reasoning": "Terms satisfy the requirements.",
+                "message": "Accepted.",
+                "stance": "positive",
+                "offer": None,
+            })
+        return response_model.model_validate({
+            "action": "accept",
+            "offer": None,
+            "message": "Accepted.",
+            "reasoning": "Terms satisfy the requirements.",
+            "stance": "positive",
+        })
+
+    monkeypatch.setattr(llm_agent, "structured_call", fake_structured_call)
+    context = VendorPricingAgentAdapter(VendorPricingNegotiationAgent())._context({
+        "agent": {"id": "vendor-1"},
+        "offer_fields": [{"key": key} for key in valid_offer()],
+        "current_agent_id": "vendor-1",
+        "history": [
+            {
+                "action": "offer",
+                "agent": "Vendor",
+                "agent_id": "vendor-1",
+                "offer": valid_offer(),
+            },
+            {
+                "action": "counteroffer",
+                "agent": "Buyer",
+                "agent_id": "buyer",
+                "offer": {**valid_offer(), "unit_price": 110},
+            },
+        ],
+    })
+    agent = VendorPricingNegotiationAgent()
+
+    asyncio.run(agent.generate_turn(context))
+    asyncio.run(agent.evaluate_offer(context))
+
+    assert [call[0] for call in calls] == [
+        VendorPricingReasoningResponse,
+        VendorPricingEvaluationResponse,
+    ]
+    for _, system, user, model, fallbacks in calls:
+        assert model == "ollama_chat/qwen2.5:3b-instruct"
+        assert fallbacks == []
+        assert '"offer_progress"' in user
+        assert '"progress_status": "changed"' in user
+        assert '"previous_offer_owner": "Vendor"' in user
+        assert '"latest_offer_owner": "Buyer"' in user
+        assert "Compare the latest proposal with the previous proposal" in system
+        assert "Do not claim a concession merely because a numeric field increased or decreased" in system
+        assert "Do not claim a proposal is repeated unless repeated_offer is true" in system
+        assert "Use only the supplied public negotiation history and derived progress facts" in system
+        assert "Do not invent prices, costs, margins, budgets, or commercial constraints" in system
 
 
 def test_llm_agent_validates_mocked_reasoning_and_evaluation_outputs(monkeypatch):

@@ -1,5 +1,5 @@
 import math
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -11,6 +11,38 @@ VENDOR_PRICING_OFFER_FIELDS = {
     "payment_terms_days",
     "warranty_months",
 }
+
+VendorPricingOfferValue = int | float | str
+
+
+class VendorPricingOfferFieldChange(BaseModel):
+    previous: VendorPricingOfferValue | None = None
+    current: VendorPricingOfferValue | None = None
+
+
+class VendorPricingOfferProgress(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    offer_count: int = Field(ge=0)
+    invalid_offer_count: int = Field(ge=0)
+    latest_offer: dict[str, VendorPricingOfferValue] | None = None
+    latest_offer_owner_id: str | None = None
+    latest_offer_owner: str | None = None
+    previous_offer: dict[str, VendorPricingOfferValue] | None = None
+    previous_offer_owner_id: str | None = None
+    previous_offer_owner: str | None = None
+    changed_fields: dict[str, VendorPricingOfferFieldChange] = Field(default_factory=dict)
+    unchanged_fields: list[str] = Field(default_factory=list)
+    repeated_offer: bool = False
+    progress_status: Literal["no_offers", "first_offer", "changed", "repeated"]
+
+
+class VendorPricingContext(BaseModel):
+    """Internal model context; scenario-specific fields remain dynamically supplied."""
+
+    model_config = ConfigDict(extra="allow")
+
+    offer_progress: VendorPricingOfferProgress | None = None
 
 
 class VendorPricingStartRequest(BaseModel):

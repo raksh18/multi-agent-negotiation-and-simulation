@@ -75,6 +75,9 @@ Current offer:
 Previous negotiation history:
 {json.dumps(history, indent=2)}
 
+Offer progress:
+{json.dumps(context.get("offer_progress", {}), indent=2)}
+
 Offer evaluation:
 {json.dumps(evaluation, indent=2)}
 
@@ -104,6 +107,19 @@ Instructions:
 9. Never accept your own offer.
 10. Keep all offer values numeric.
 11. Explain your decision professionally.
+
+OFFER PROGRESS RULES:
+- Compare the latest proposal with the previous proposal.
+- Use previous/latest owner IDs to identify which proposal was made by you
+  (owner ID matching your agent ID) and which was made by the other participant.
+- Consider changed fields, unchanged fields, repeated_offer, and progress_status
+  as supplied objective facts.
+- Do not treat every numerical increase or decrease as a concession.
+- Do not claim a repeated proposal unless repeated_offer is true.
+- If previous_offer is null, identify this as the first-offer situation.
+- Use only the supplied public negotiation history and derived progress facts.
+- Do not invent salary ranges, competing offers, company budgets, market rates,
+  or personal constraints.
 
 For action "counter", provide all five offer fields.
 

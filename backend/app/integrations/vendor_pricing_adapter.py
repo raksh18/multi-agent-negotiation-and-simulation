@@ -7,6 +7,8 @@ from typing import Any
 from app.integrations.llm_agent import (
     VendorPricingNegotiationAgent,
 )
+from app.schemas.vendor_pricing import VendorPricingContext
+from app.services.offer_progress import analyze_offer_progress
 
 
 class VendorPricingAgentAdapter:
@@ -28,12 +30,15 @@ class VendorPricingAgentAdapter:
             for participant in safe.get("agents", [])
         ]
 
+        raw_history = safe.get("history", [])
+        history = list(raw_history) if isinstance(raw_history, (list, tuple)) else []
         safe["history"] = [
             {key: value for key, value in event.items() if key != "reasoning"}
             if isinstance(event, dict)
             else event
-            for event in safe.get("history", [])
+            for event in history
         ]
+        safe["offer_progress"] = analyze_offer_progress(safe["history"])
 
         # Keep both aliases consumed by current adapters and the PR prompt.
         if "offer_evaluation" not in safe:
@@ -44,7 +49,7 @@ class VendorPricingAgentAdapter:
 
         safe["current_agent_id"] = current_id
 
-        return safe
+        return VendorPricingContext.model_validate(safe).model_dump()
 
     async def generate_turn(
         self,

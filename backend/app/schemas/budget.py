@@ -81,6 +81,29 @@ class HistoryItem(BaseModel):
     offer: dict[str, float] | None = None
 
 
+BudgetOfferValue = float | str
+
+
+class OfferFieldChange(BaseModel):
+    previous: BudgetOfferValue | None
+    current: BudgetOfferValue | None
+
+
+class BudgetOfferProgress(BaseModel):
+    offer_count: int = Field(ge=0)
+    invalid_offer_count: int = Field(ge=0)
+    latest_offer: dict[str, BudgetOfferValue] | None = None
+    latest_offer_owner_id: str | None = None
+    latest_offer_owner: str | None = None
+    previous_offer: dict[str, BudgetOfferValue] | None = None
+    previous_offer_owner_id: str | None = None
+    previous_offer_owner: str | None = None
+    changed_fields: dict[str, OfferFieldChange] = Field(default_factory=dict)
+    unchanged_fields: list[str] = Field(default_factory=list)
+    repeated_offer: bool = False
+    progress_status: Literal["no_offers", "first_offer", "changed", "repeated"]
+
+
 class BudgetContext(BaseModel):
     total_budget: float = Field(gt=0)
     project_requirements: str
@@ -89,6 +112,7 @@ class BudgetContext(BaseModel):
     max_rounds: int
     history: list[HistoryItem] = Field(default_factory=list)
     last_offer: dict[str, float] | None = None
+    offer_progress: BudgetOfferProgress | None = None
 
 
 class OfferEvaluation(BaseModel):

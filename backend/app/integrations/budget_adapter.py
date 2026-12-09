@@ -11,7 +11,13 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from app.orchestrator.budget_agent import BudgetAgent
-from app.schemas.budget import BudgetContext, CategoryRule, HistoryItem
+from app.schemas.budget import (
+    BudgetContext,
+    BudgetOfferProgress,
+    CategoryRule,
+    HistoryItem,
+)
+from app.services.offer_progress import analyze_offer_progress
 from app.services.scenario_service import get_scenario_by_id
 
 logger = logging.getLogger(__name__)
@@ -175,28 +181,45 @@ def context_to_budget(
     if not categories:
         raise ValueError("Could not determine budget categories")
 
-    history: list[HistoryItem] = []
-
-    for item in _get(
+    raw_history = _get(
         context,
         "history",
         "turns",
         default=[],
-    ) or []:
+    ) or []
+    try:
+        history_events = list(raw_history)
+    except TypeError:
+        logger.warning("Ignoring malformed budget history")
+        history_events = []
+
+    offer_progress = BudgetOfferProgress.model_validate(
+        analyze_offer_progress(history_events)
+    )
+    history: list[HistoryItem] = []
+
+    for item in history_events:
 
         try:
+            if not isinstance(item, dict):
+                raise ValueError("History item must be an object")
+
+            action = _get(item, "action")
+            if action == "counteroffer":
+                action = "counter"
+
             history.append(
                 HistoryItem(
-                    round=int(_get(item, "round", default=0)),
-                    agent_id=str(_get(item, "agent_id", default="")),
-                    agent_name=str(_get(item, "agent_name", default="")),
-                    action=_get(item, "action", default="offer"),
-                    message=str(_get(item, "message", default="")),
+                    round=int(item["round"]),
+                    agent_id=item["agent_id"],
+                    agent_name=_get(item, "agent", "agent_name"),
+                    action=action,
+                    message=item["message"],
                     offer=_numbers(_get(item, "offer")),
                 )
             )
 
-        except (ValueError, TypeError):
+        except (KeyError, ValueError, TypeError):
             logger.warning("Skipping malformed budget history item")
 
     budget_context = BudgetContext(
@@ -209,6 +232,7 @@ def context_to_budget(
         max_rounds=int(_get(context, "max_rounds", default=10)),
         history=history,
         last_offer=last_offer,
+        offer_progress=offer_progress,
     )
 
     return budget_context, agent

@@ -1,11 +1,75 @@
 import asyncio
 import copy
+import json
 
 import pytest
 
 from app.job_offer.agent_adapter import JobOfferReasoningAdapter
-from app.job_offer.context import evaluation_context, reasoning_context
+from app.job_offer.candidate_agent import CandidateAgent
+from app.job_offer.context import (
+    JobOfferOfferProgress,
+    evaluation_context,
+    reasoning_context,
+)
 from app.job_offer.evaluation_agent import JobOfferEvaluationAgent
+from app.job_offer.hr_agent import HRAgent
+from app.orchestrator.history_manager import HistoryManager
+
+
+def make_offer(
+    *,
+    base_salary=100000,
+    bonus_percent=10,
+    joining_bonus=25000,
+    remote_days=2,
+    vacation_days=20,
+):
+    return {
+        "base_salary": base_salary,
+        "bonus_percent": bonus_percent,
+        "joining_bonus": joining_bonus,
+        "remote_days": remote_days,
+        "vacation_days": vacation_days,
+    }
+
+
+def add_offer_event(history, *, round_number, agent, agent_id, action, offer):
+    return HistoryManager().add_event(
+        {"current_round": round_number, "history": history},
+        agent=agent,
+        agent_id=agent_id,
+        action=action,
+        offer=offer,
+        message=f"Public {action}",
+        reasoning=f"PRIVATE_REASONING_{agent_id}",
+        stance="collaborative",
+    )
+
+
+def make_progress_history():
+    history = []
+    add_offer_event(
+        history,
+        round_number=1,
+        agent="Hiring Manager",
+        agent_id="employer",
+        action="offer",
+        offer=make_offer(),
+    )
+    add_offer_event(
+        history,
+        round_number=2,
+        agent="Candidate",
+        agent_id="candidate",
+        action="counteroffer",
+        offer=make_offer(
+            base_salary=110000,
+            bonus_percent=15,
+            remote_days=4,
+            vacation_days=25,
+        ),
+    )
+    return history
 
 
 def make_context(active_agent_id="employer"):
@@ -111,6 +175,96 @@ def test_reasoning_projection_keeps_only_active_agent_private_profile(
     assert context == original
 
 
+def test_job_offer_first_proposal_is_typed_and_shared_by_both_projections():
+    context = make_context()
+    original = copy.deepcopy(context)
+
+    reasoning = reasoning_context(context)["offer_progress"]
+    evaluation = evaluation_context(context)["offer_progress"]
+
+    assert JobOfferOfferProgress.model_validate(reasoning).progress_status == "first_offer"
+    assert reasoning["previous_offer"] is None
+    assert reasoning["latest_offer_owner_id"] == "employer"
+    assert reasoning["latest_offer"] == context["history"][0]["offer"]
+    assert evaluation == reasoning
+    assert context == original
+
+
+def test_job_offer_progress_tracks_changed_and_unchanged_terms_and_owners():
+    context = make_context("candidate")
+    context["history"] = make_progress_history()
+    original = copy.deepcopy(context)
+
+    reasoning = reasoning_context(context)["offer_progress"]
+    evaluation = evaluation_context(context)["offer_progress"]
+
+    assert reasoning["previous_offer_owner_id"] == "employer"
+    assert reasoning["previous_offer_owner"] == "Hiring Manager"
+    assert reasoning["latest_offer_owner_id"] == "candidate"
+    assert reasoning["latest_offer_owner"] == "Candidate"
+    assert reasoning["changed_fields"] == {
+        "base_salary": {"previous": 100000, "current": 110000},
+        "bonus_percent": {"previous": 10, "current": 15},
+        "remote_days": {"previous": 2, "current": 4},
+        "vacation_days": {"previous": 20, "current": 25},
+    }
+    assert reasoning["unchanged_fields"] == ["joining_bonus"]
+    assert reasoning["progress_status"] == "changed"
+    assert reasoning["repeated_offer"] is False
+    assert evaluation == reasoning
+    assert "reasoning" not in str(reasoning)
+    assert "PRIVATE_REASONING" not in str(reasoning)
+    assert context == original
+
+
+def test_job_offer_progress_marks_repeated_earlier_proposal_with_latest_owners():
+    context = make_context("employer")
+    history = make_progress_history()
+    add_offer_event(
+        history,
+        round_number=3,
+        agent="Hiring Manager",
+        agent_id="employer",
+        action="counteroffer",
+        offer=make_offer(),
+    )
+    context["history"] = history
+
+    progress = reasoning_context(context)["offer_progress"]
+
+    assert progress["previous_offer_owner_id"] == "candidate"
+    assert progress["latest_offer_owner_id"] == "employer"
+    assert progress["repeated_offer"] is True
+    assert progress["progress_status"] == "repeated"
+
+
+@pytest.mark.parametrize(
+    ("history", "invalid_offer_count", "offer_count"),
+    [
+        (None, 0, 0),
+        (42, 0, 0),
+        ("not history", 0, 0),
+        ([None, {"action": "counteroffer", "offer": []}], 1, 0),
+    ],
+)
+def test_job_offer_projections_handle_missing_or_malformed_history(
+    history, invalid_offer_count, offer_count
+):
+    context = make_context()
+    context["history"] = history
+    original = copy.deepcopy(context)
+
+    reasoning = reasoning_context(context)
+    evaluation = evaluation_context(context)
+
+    for safe in (reasoning, evaluation):
+        assert safe["offer_progress"]["offer_count"] == offer_count
+        assert safe["offer_progress"]["invalid_offer_count"] == invalid_offer_count
+        assert safe["offer_progress"]["progress_status"] == "no_offers"
+    assert reasoning["offer_progress"] == evaluation["offer_progress"]
+    assert context == original
+
+
 @pytest.mark.parametrize("agent_id", ["employer", "candidate"])
 def test_reasoning_adapter_routes_the_projected_context(agent_id):
     class StubAgent:
@@ -132,6 +286,84 @@ def test_reasoning_adapter_routes_the_projected_context(agent_id):
     target = adapter.hr_agent if agent_id == "employer" else adapter.candidate_agent
     assert result == {"action": "reject", "offer": None}
     assert target.received == reasoning_context(context)
+    assert context == original
+
+
+@pytest.mark.parametrize(
+    ("agent_id", "agent_type", "own_goal", "other_goal"),
+    [
+        ("employer", HRAgent, "employer private goal", "candidate private goal"),
+        ("candidate", CandidateAgent, "candidate private goal", "employer private goal"),
+    ],
+)
+def test_hr_and_candidate_prompts_receive_progress_without_other_private_data(
+    agent_id, agent_type, own_goal, other_goal
+):
+    class Response:
+        content = json.dumps({
+            "action": "counter",
+            "offer": make_offer(base_salary=105000, bonus_percent=12),
+            "message": "Here is a revised proposal.",
+            "reasoning": "The terms can be adjusted.",
+            "stance": "collaborative",
+        })
+
+    class StubLLM:
+        prompt = None
+
+        async def ainvoke(self, prompt):
+            self.prompt = prompt
+            return Response()
+
+    context = make_context(agent_id)
+    history = make_progress_history()
+    if agent_id == "candidate":
+        add_offer_event(
+            history,
+            round_number=3,
+            agent="Hiring Manager",
+            agent_id="employer",
+            action="counteroffer",
+            offer=make_offer(
+                base_salary=105000,
+                bonus_percent=12,
+                remote_days=3,
+                vacation_days=22,
+            ),
+        )
+    context["history"] = history
+    context["current_offer"] = history[-1]["offer"]
+    context["current_offer_agent_id"] = history[-1]["agent_id"]
+    context["offer_evaluation"] = {
+        "decision": "counter",
+        "reasoning": "private evaluator reasoning",
+    }
+    original = copy.deepcopy(context)
+    target_agent = agent_type.__new__(agent_type)
+    target_agent.llm = StubLLM()
+    adapter = JobOfferReasoningAdapter.__new__(JobOfferReasoningAdapter)
+    adapter.hr_agent = target_agent if agent_id == "employer" else None
+    adapter.candidate_agent = target_agent if agent_id == "candidate" else None
+
+    result = asyncio.run(adapter.generate_turn(context))
+    prompt = target_agent.llm.prompt
+
+    assert result["action"] == "counter"
+    expected_previous_owner = "employer" if agent_id == "employer" else "candidate"
+    expected_latest_owner = "candidate" if agent_id == "employer" else "employer"
+    assert f'"previous_offer_owner_id": "{expected_previous_owner}"' in prompt
+    assert f'"latest_offer_owner_id": "{expected_latest_owner}"' in prompt
+    assert '"progress_status": "changed"' in prompt
+    assert '"remote_days": {' in prompt
+    assert '"vacation_days": {' in prompt
+    assert "Do not treat every numerical increase or decrease as a concession." in prompt
+    assert "Do not claim a repeated proposal unless repeated_offer is true." in prompt
+    assert "If previous_offer is null, identify this as the first-offer situation." in prompt
+    assert "Do not invent salary ranges, competing offers, company budgets, market rates" in prompt
+    assert own_goal in prompt
+    assert other_goal not in prompt
+    assert "PRIVATE_REASONING" not in prompt
+    assert "private evaluator reasoning" not in prompt
     assert context == original
 
 
@@ -174,19 +406,51 @@ def test_evaluation_agent_builds_prompt_from_safe_projection():
             return Response()
 
     context = make_context("candidate")
+    history = make_progress_history()
+    history[0]["message"] = "Here is our offer"
+    history[0]["client_action_id"] = "public-action-id"
+    add_offer_event(
+        history,
+        round_number=3,
+        agent="Hiring Manager",
+        agent_id="employer",
+        action="counteroffer",
+        offer=make_offer(
+            base_salary=105000,
+            bonus_percent=12,
+            remote_days=3,
+            vacation_days=22,
+        ),
+    )
+    context["history"] = history
+    context["current_offer"] = history[-1]["offer"]
+    context["current_offer_agent_id"] = "employer"
     original = copy.deepcopy(context)
+    reasoning_progress = reasoning_context(context)["offer_progress"]
+    evaluation_progress = evaluation_context(context)["offer_progress"]
     evaluator = JobOfferEvaluationAgent.__new__(JobOfferEvaluationAgent)
     evaluator.llm = StubLLM()
 
     result = asyncio.run(evaluator.evaluate_offer(context))
 
     assert result["decision"] == "accept"
+    assert evaluation_progress == reasoning_progress
+    assert '"previous_offer_owner_id": "candidate"' in evaluator.llm.prompt
+    assert '"latest_offer_owner_id": "employer"' in evaluator.llm.prompt
+    assert '"progress_status": "changed"' in evaluator.llm.prompt
+    assert '"remote_days": {' in evaluator.llm.prompt
+    assert '"vacation_days": {' in evaluator.llm.prompt
     assert "candidate private goal" in evaluator.llm.prompt
     assert "candidate private constraint" in evaluator.llm.prompt
     assert "employer private goal" not in evaluator.llm.prompt
     assert "candidate private personality" not in evaluator.llm.prompt
     assert "candidate secret" not in evaluator.llm.prompt
     assert "private reasoning from the previous turn" not in evaluator.llm.prompt
+    assert "PRIVATE_REASONING" not in evaluator.llm.prompt
+    assert '"latest_offer_owner_id": "employer"' in evaluator.llm.prompt
+    assert "Do not treat every numerical increase or decrease as a concession." in evaluator.llm.prompt
+    assert "Do not claim a repeated proposal unless repeated_offer is true." in evaluator.llm.prompt
+    assert "If previous_offer is null, identify this as the first-offer situation." in evaluator.llm.prompt
     assert "Here is our offer" in evaluator.llm.prompt
     assert "public-action-id" in evaluator.llm.prompt
     assert context == original
