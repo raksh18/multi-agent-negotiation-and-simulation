@@ -62,6 +62,65 @@ class BudgetAgent:
         )
         self.max_attempts = max_attempts
 
+    def _negotiation_guidance(self) -> str:
+        identity = f"{self.name} {self.role}".casefold()
+        if "project manager" in identity or "project owner" in identity:
+            role_guidance = (
+                "Consider the overall project requirements and balance competing "
+                "department needs. Relate category funding to the stated requirements."
+            )
+        elif "finance lead" in identity or "budget holder" in identity:
+            role_guidance = (
+                "Protect the total budget, evaluate whether requests are justified "
+                "by the supplied requirements, and consider financial feasibility."
+            )
+        elif "department head" in identity or "cost stakeholder" in identity:
+            role_guidance = (
+                "Justify the department's requirements and explain why requested "
+                "funding is necessary to support the supplied project goals."
+            )
+        else:
+            role_guidance = (
+                "Reason from the active agent's supplied role, goals, and constraints; "
+                "do not assume responsibilities that are not provided."
+            )
+
+        return (
+            "ROLE-SPECIFIC REASONING:\n"
+            f"- {role_guidance}\n"
+            "- This focus supplements, and must not override, your actual goals "
+            "and constraints above.\n\n"
+            "CONSTRAINT AND FACTUAL GROUNDING:\n"
+            "- Use only the total budget, project requirements, displayed category "
+            "bounds, and your supplied goals and constraints.\n"
+            "- Do not invent category minimums or maximums, priorities, cost estimates, "
+            "financial policies, or spending limits.\n"
+            "- If a useful numerical limit is missing, acknowledge that it was not "
+            "provided and reason only from the available context.\n"
+            "- Do not claim a category-limit violation unless that limit is explicitly "
+            "provided.\n\n"
+            "OFFER COMPARISON AND REASONING:\n"
+            "- Compare the latest and previous offers using the supplied offer-progress "
+            "facts. Match offer owner IDs against the ACTIVE AGENT ID to distinguish "
+            "your own proposal from another participant's proposal.\n"
+            "- Identify important changed and unchanged categories. Explain material "
+            "changes and why important allocations are retained in your reasoning.\n"
+            "- Explain the context-supported trade-off when money moves between "
+            "categories; the total budget is fixed, so funding one category affects "
+            "what remains for others.\n"
+            "- Do not change an allocation without a reason grounded in the supplied "
+            "requirements, goals, or constraints.\n"
+            "- A numerical increase or decrease alone is not a concession. Claim a "
+            "proposal is repeated only when the analyzer's repeated flag is true.\n"
+            "- If the analyzer reports a repeated offer, do not repeat it without a "
+            "context-supported reason, and explain why maintaining that position is "
+            "justified.\n"
+            "- Do not invent or infer negotiation history.\n"
+            "- Do not accept an offer merely because it is numerically close or the "
+            "negotiation is near its final round. Base accept, counter, or reject on "
+            "the actual goals, constraints, and validated offer."
+        )
+
     def _system(self) -> str:
         return (
             f"You are {self.name}, the {self.role}, "
@@ -69,6 +128,7 @@ class BudgetAgent:
             f"Your goals: {'; '.join(self.goals)}\n"
             f"Your constraints: {'; '.join(self.constraints) or 'none'}\n"
             f"Personality: {PERSONALITY.get(self.personality, self.personality)}\n\n"
+            f"{self._negotiation_guidance()}\n\n"
             "Choose exactly ONE action:\n"
             "1. offer: Propose a complete budget allocation.\n"
             "2. counter: Reject the previous offer and propose an alternative.\n"
@@ -80,10 +140,11 @@ class BudgetAgent:
             "- Every allocation must be numeric.\n"
             "- No additional categories.\n"
             "- All allocations must add up exactly to the total budget.\n"
-            "- Accept and reject actions must have an empty offer.\n"
+            "- Accept and reject actions must have offer: null.\n"
             "- Never accept an invalid offer.\n\n"
             "Return structured output matching the requested schema.\n"
-            "Explain your reasoning and address the other party in your message.\n"
+            "Use the reasoning field to explain important allocation changes and "
+            "retained terms. Address the other party in your message.\n"
             "Use stance: firm, flexible, conceding, accepting, or rejecting."
         )
 
@@ -114,20 +175,24 @@ class BudgetAgent:
         if progress is None:
             offer_progress = (
                 "OFFER PROGRESS:\n"
-                "Analysis unavailable. "
-                + (
-                    "No prior offer exists; this is the first offer."
-                    if ctx.last_offer is None
-                    else f"Latest offer: {ctx.last_offer}; owner not recorded."
-                )
+                "Analysis unavailable; do not claim first-offer, field-change, or "
+                "repeat status unless supported by the supplied history."
             )
+            if ctx.last_offer is not None:
+                offer_progress += (
+                    f"\nLatest offer: {ctx.last_offer}; owner not recorded."
+                )
         else:
             previous_offer = (
                 f"{progress.previous_offer} "
                 f"(owner: {progress.previous_offer_owner or 'not recorded'}; "
                 f"ID: {progress.previous_offer_owner_id or 'not recorded'})"
                 if progress.previous_offer is not None
-                else "none (no prior offer; this is the first offer)"
+                else (
+                    "none (this is the first valid offer)"
+                    if progress.offer_count > 0
+                    else "none (no valid offer found in the supplied history)"
+                )
             )
             latest_offer = (
                 f"{progress.latest_offer} "
@@ -156,6 +221,7 @@ class BudgetAgent:
             offer_progress = "OFFER PROGRESS:\n" + offer_progress
 
         parts = [
+            f"ACTIVE AGENT: {self.name} (ID: {self.agent_id}; role: {self.role})",
             f"TOTAL BUDGET: {ctx.total_budget}",
             f"PROJECT REQUIREMENTS:\n{ctx.project_requirements}",
             f"AVAILABLE CATEGORIES:\n{categories}",
@@ -170,14 +236,10 @@ class BudgetAgent:
             ),
         ]
 
-        if not ctx.categories:
-            parts.append(
-                "Create 3 to 8 sensible categories in your first offer."
-            )
-
         if ctx.round >= ctx.max_rounds - 1:
             parts.append(
-                "The negotiation is nearly over. Move toward agreement."
+                "The negotiation is near its final round. Make a reasoned decision, "
+                "but do not relax stated constraints or accept solely to end the negotiation."
             )
 
         if required_action:
@@ -316,10 +378,13 @@ class BudgetAgent:
             f"Your goals: {'; '.join(self.goals)}.\n"
             f"Your constraints: {'; '.join(self.constraints) or 'none'}.\n"
             f"Personality: {PERSONALITY.get(self.personality, self.personality)}.\n\n"
+            f"{self._negotiation_guidance()}\n\n"
             "Evaluate the proposed budget allocation.\n"
             "Choose exactly one decision: accept, counter, or reject.\n"
             "Satisfaction must be between 0 and 100.\n"
-            "Explain your decision briefly."
+            "Use the same offer-progress facts and context as the reasoning agent. "
+            "Explain the decision briefly, grounding it in the active agent's goals "
+            "and constraints."
         )
 
         try:
