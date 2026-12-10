@@ -82,6 +82,61 @@ def test_provider_failure_does_not_manufacture_acceptance(monkeypatch):
         asyncio.run(make_agent().evaluate(make_context()))
 
 
+@pytest.mark.parametrize("operation", ["turn", "evaluation"])
+def test_private_provider_exception_details_are_not_logged_or_returned(
+    monkeypatch,
+    caplog,
+    operation,
+):
+    import app.orchestrator.budget_agent as budget_agent_module
+
+    secret = "PRIVATE_CATEGORY_LIMIT=73129"
+
+    async def provider_failure(*args, **kwargs):
+        raise RuntimeError(f"rejected model input contained {secret}")
+
+    monkeypatch.setattr(budget_agent_module, "structured_call", provider_failure)
+    agent = make_agent()
+    agent.max_attempts = 1
+
+    with pytest.raises(AgentTurnError) as raised:
+        if operation == "turn":
+            asyncio.run(agent.take_turn(make_context()))
+        else:
+            asyncio.run(agent.evaluate(make_context()))
+
+    assert secret not in caplog.text
+    assert secret not in str(raised.value)
+    assert "error_category=RuntimeError" in caplog.text
+    assert "scenario=project-budget" in caplog.text
+
+
+def test_non_transient_turn_failure_is_not_retried_by_outer_validation_loop(
+    monkeypatch,
+):
+    import app.orchestrator.budget_agent as budget_agent_module
+
+    calls = 0
+
+    async def authentication_failure(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise PermissionError("provider credentials rejected")
+
+    monkeypatch.setattr(
+        budget_agent_module,
+        "structured_call",
+        authentication_failure,
+    )
+    agent = make_agent()
+    agent.max_attempts = 3
+
+    with pytest.raises(AgentTurnError, match="could not generate"):
+        asyncio.run(agent.take_turn(make_context()))
+
+    assert calls == 1
+
+
 def test_missing_project_budget_model_is_reported():
     agent = make_agent()
     agent.model = None
@@ -358,3 +413,27 @@ def test_existing_required_action_validation_is_unchanged():
     _, errors = agent._check(turn, make_context(), required_action="accept")
 
     assert errors == ["Action must be 'accept', not 'counter'."]
+
+
+@pytest.mark.parametrize("amount", [float("nan"), float("inf"), float("-inf")])
+def test_agent_turn_rejects_non_finite_allocation_values(amount):
+    with pytest.raises(ValueError):
+        AgentTurn(
+            action="offer",
+            message="Here is an allocation.",
+            reasoning="It fits the requirements.",
+            stance="flexible",
+            offer={"development": amount},
+        )
+
+
+def test_agent_turn_rejects_unexpected_response_fields():
+    with pytest.raises(ValueError):
+        AgentTurn.model_validate({
+            "action": "offer",
+            "message": "Here is an allocation.",
+            "reasoning": "It fits the requirements.",
+            "stance": "flexible",
+            "offer": {"development": 100},
+            "unexpected": "field",
+        })

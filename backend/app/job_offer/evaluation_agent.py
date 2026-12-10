@@ -3,9 +3,15 @@ import json
 import os
 
 from dotenv import load_dotenv
-from langchain_google_genai import ChatGoogleGenerativeAI
-from app.job_offer.config import job_offer_model
+from app.job_offer.config import (
+    create_job_offer_models,
+    invoke_validated_job_offer_response,
+)
 from app.job_offer.context import evaluation_context
+from app.job_offer.structured_output import (
+    parse_json_object,
+    validate_job_offer,
+)
 
 load_dotenv()
 
@@ -26,11 +32,8 @@ class JobOfferEvaluationAgent:
                 "GEMINI_API_KEY is missing. Check your .env file."
             )
 
-        self.llm = ChatGoogleGenerativeAI(
-            model=job_offer_model(),
-            google_api_key=api_key,
-            temperature=0.2,
-        )
+        self.models = create_job_offer_models(api_key)
+        self.llm = self.models[0]
 
     async def evaluate_offer(self, context: dict) -> dict:
         """Evaluate the current offer and decide the next action."""
@@ -46,10 +49,11 @@ class JobOfferEvaluationAgent:
 
         current_offer = context.get("current_offer")
 
-        if not isinstance(current_offer, dict):
-            raise ValueError(
-                "A valid current offer is required for evaluation."
-            )
+        validate_job_offer(
+            current_offer,
+            "Current Job Offer",
+            require_complete=False,
+        )
 
         offer_agent_id = context.get("current_offer_agent_id")
 
@@ -76,6 +80,10 @@ goals and constraints. Distinguish qualitative goals/preferences from explicit
 numerical limits. Do not invent salary limits, budgets, maximum bonuses,
 compensation policies, or personal preferences. If an important numerical
 constraint was not supplied, acknowledge that it is unavailable.
+
+If the receiving-agent profile contains an enabled candidate_minimum_salary
+or employer_maximum_salary strategy, treat that reservation as a hard bound
+and never recommend acceptance outside it.
 
 ALL AGENTS:
 {json.dumps(agents, indent=2)}
@@ -120,8 +128,8 @@ EVALUATION RULES:
    identify missing fields and acknowledge that a complete-offer assessment is
    limited. Do not treat missing fields alone as proof that a constraint was
    violated.
-6. Choose "accept" only when the available terms reasonably satisfy the
-   receiving agent's supplied goals and constraints.
+6. Choose "accept" only when all five supported fields are complete and the
+   terms reasonably satisfy the receiving agent's supplied goals and constraints.
 7. Choose "counter" when the offer is negotiable but needs improvement
    supported by those goals and constraints.
 8. Choose "reject" only when available terms support that the offer is
@@ -154,32 +162,20 @@ Return ONLY valid JSON with exactly these keys:
 Do not return Markdown or additional text.
 """
 
-        response = await self.llm.ainvoke(prompt)
-
-        content = response.content
-
-        if isinstance(content, list):
-            content = "".join(
-                item.get("text", "")
-                if isinstance(item, dict)
-                else str(item)
-                for item in content
+        def validate_response_content(content):
+            result = self.validate_result(
+                parse_json_object(content, "Evaluation Agent")
             )
+            if result["decision"] == "accept":
+                validate_job_offer(current_offer, "Accepted Job Offer")
+            return result
 
-        content = content.strip()
-
-        if content.startswith("```"):
-            content = content.split("\n", 1)[-1]
-            content = content.rsplit("```", 1)[0].strip()
-
-        try:
-            result = json.loads(content)
-        except json.JSONDecodeError as exc:
-            raise ValueError(
-                f"Evaluation Agent returned invalid JSON: {content}"
-            ) from exc
-
-        return self.validate_result(result)
+        return await invoke_validated_job_offer_response(
+            getattr(self, "models", [self.llm]),
+            prompt,
+            "Evaluation Agent",
+            validate_response_content,
+        )
 
     def validate_result(self, result: dict) -> dict:
         """Validate the evaluator's decision."""
@@ -189,20 +185,34 @@ Do not return Markdown or additional text.
                 "Evaluation Agent must return a dictionary."
             )
 
+        required_fields = {"decision", "reasoning"}
+        missing = required_fields - set(result)
+        extra = set(result) - required_fields
+        if missing:
+            raise ValueError(
+                "Evaluation Agent response is missing fields: "
+                f"{', '.join(sorted(missing))}."
+            )
+        if extra:
+            raise ValueError(
+                "Evaluation Agent response has unsupported fields: "
+                f"{', '.join(sorted(extra))}."
+            )
+
         decision = result.get("decision")
 
         if decision == "counteroffer":
             decision = "counter"
 
-        if decision not in self.ALLOWED_DECISIONS:
+        if not isinstance(decision, str) or decision not in self.ALLOWED_DECISIONS:
             raise ValueError(
                 "Invalid evaluation decision. "
                 "Expected accept, reject, or counter."
             )
+        if not isinstance(result["reasoning"], str):
+            raise ValueError("Evaluation Agent reasoning must be a string.")
 
         return {
             "decision": decision,
-            "reasoning": str(
-                result.get("reasoning", "")
-            ),
+            "reasoning": result["reasoning"],
         }

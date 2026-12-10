@@ -8,7 +8,7 @@ import os
 
 from app.schemas.budget import AgentTurn, BudgetContext, OfferEvaluation
 from app.services.budget_validator import fix_rounding_drift, validate_offer
-from app.services.llm import structured_call
+from app.services.llm import LLMAttemptBudget, structured_call
 
 logger = logging.getLogger(__name__)
 
@@ -319,8 +319,12 @@ class BudgetAgent:
         self._require_project_budget_models()
 
         errors = None
+        attempt_budget = LLMAttemptBudget.from_config(self.max_attempts)
+        last_error_category = "validation"
 
         for attempt in range(self.max_attempts):
+            if attempt_budget.remaining <= 0:
+                break
             try:
                 turn = await structured_call(
                     AgentTurn,
@@ -328,28 +332,40 @@ class BudgetAgent:
                     self._user(ctx, errors, required_action),
                     model=self.model,
                     fallback_models=self.fallback_models,
+                    attempt_budget=attempt_budget,
                 )
-
-                turn, errors = self._check(
-                    turn,
-                    ctx,
-                    required_action,
-                )
-
-                if not errors:
-                    return turn
-
             except Exception as exc:
-                logger.exception(
-                    "Budget turn generation failed for %s, attempt %s",
+                last_error_category = type(exc).__name__
+                logger.error(
+                    "event=project_budget_turn_failed scenario=project-budget "
+                    "agent=%s attempt=%s error_category=%s",
                     self.name,
                     attempt + 1,
+                    last_error_category,
                 )
-                errors = [f"Structured generation failed: {exc}"]
+                raise AgentTurnError(
+                    f"{self.name} could not generate a valid turn."
+                ) from None
 
+            turn, errors = self._check(
+                turn,
+                ctx,
+                required_action,
+            )
+
+            if not errors:
+                return turn
+
+        logger.error(
+            "event=project_budget_turn_exhausted scenario=project-budget "
+            "agent=%s attempts=%s error_category=%s",
+            self.name,
+            attempt_budget.limit,
+            last_error_category,
+        )
         raise AgentTurnError(
-            f"{self.name} failed to produce a valid turn "
-            f"after {self.max_attempts} attempts: {errors}"
+            f"{self.name} failed to produce a valid turn after "
+            f"{attempt_budget.limit} attempts."
         )
 
     async def evaluate(self, ctx: BudgetContext) -> OfferEvaluation:
@@ -403,13 +419,15 @@ class BudgetAgent:
             return result
 
         except Exception as exc:
-            logger.exception(
-                "LLM offer evaluation failed for %s",
+            logger.error(
+                "event=project_budget_evaluation_failed scenario=project-budget "
+                "agent=%s error_category=%s",
                 self.name,
+                type(exc).__name__,
             )
             raise AgentTurnError(
                 f"{self.name} could not evaluate the offer; no decision was recorded."
-            ) from exc
+            ) from None
 
     def _require_project_budget_models(self) -> None:
         if not self.model:

@@ -2,6 +2,7 @@ import math
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from app.schemas.strategy import VendorPricingStrategy
 
 
 VENDOR_PRICING_OFFER_FIELDS = {
@@ -57,6 +58,7 @@ class VendorPricingStartRequest(BaseModel):
     currency: str = Field(default="INR", min_length=3, max_length=3)
     max_rounds: int = Field(default=8, strict=True, ge=1, le=30)
     vendor_names: list[str] | None = None
+    strategy: VendorPricingStrategy | None = None
 
     @field_validator("product")
     @classmethod
@@ -112,7 +114,11 @@ def validate_vendor_pricing_offer(offer: Any, requested_quantity: Any) -> dict[s
     for key, value in offer.items():
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"Vendor Pricing offer field '{key}' must be numeric")
-        if not math.isfinite(value):
+        try:
+            finite = math.isfinite(value)
+        except OverflowError:
+            finite = False
+        if not finite:
             raise ValueError(f"Vendor Pricing offer field '{key}' must be finite")
 
     if offer["unit_price"] <= 0:

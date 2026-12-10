@@ -13,6 +13,12 @@ from app.job_offer.context import (
 )
 from app.job_offer.evaluation_agent import JobOfferEvaluationAgent
 from app.job_offer.hr_agent import HRAgent
+from app.job_offer.structured_output import (
+    PRIVACY_RETRY_FEEDBACK,
+    PrivateStrategyDisclosureError,
+    parse_json_object,
+    validate_public_text_privacy,
+)
 from app.orchestrator.history_manager import HistoryManager
 
 
@@ -175,6 +181,36 @@ def test_reasoning_projection_keeps_only_active_agent_private_profile(
     assert context == original
 
 
+@pytest.mark.parametrize(
+    ("agent_id", "field", "agent_limit", "global_limit", "expected", "other_field"),
+    [
+        ("candidate", "candidate_minimum_salary", 110000, 120000, 120000, "employer_maximum_salary"),
+        ("employer", "employer_maximum_salary", 180000, 160000, 160000, "candidate_minimum_salary"),
+    ],
+)
+def test_reasoning_and_evaluation_use_effective_active_agent_reservation(
+    agent_id, field, agent_limit, global_limit, expected, other_field
+):
+    context = make_context(agent_id)
+    active_agent = next(item for item in context["agents"] if item["id"] == agent_id)
+    active_agent["strategy"] = {
+        "job_offer": {"enabled": True, field: agent_limit},
+    }
+    context["agent"] = copy.deepcopy(active_agent)
+    context["strategy"] = {
+        "job_offer": {
+            "enabled": True,
+            field: global_limit,
+            other_field: 200000,
+        },
+    }
+
+    for projection in (reasoning_context(context), evaluation_context(context)):
+        strategy = projection["agent"]["strategy"]["job_offer"]
+        assert strategy[field] == expected
+        assert other_field not in strategy
+
+
 def test_job_offer_first_proposal_is_typed_and_shared_by_both_projections():
     context = make_context()
     original = copy.deepcopy(context)
@@ -319,6 +355,186 @@ def capture_evaluation_prompt(context, result):
     return evaluator.llm.prompt
 
 
+def test_job_offer_parser_accepts_json_and_json_fenced_output():
+    assert parse_json_object('{"decision":"accept"}', "test") == {
+        "decision": "accept"
+    }
+    assert parse_json_object(
+        '```json\n{"decision":"accept"}\n```',
+        "test",
+    ) == {"decision": "accept"}
+
+
+def test_job_offer_parser_rejects_duplicate_json_fields():
+    with pytest.raises(ValueError, match="invalid JSON"):
+        parse_json_object(
+            '{"decision":"reject","decision":"accept"}',
+            "Evaluation Agent",
+        )
+
+
+@pytest.mark.parametrize("agent_id", ["employer", "candidate", "evaluation"])
+def test_malformed_provider_output_does_not_echo_raw_content(agent_id):
+    raw_content = "not-json PRIVATE_RAW_MODEL_RESPONSE"
+
+    class RawLLM:
+        async def ainvoke(self, prompt):
+            return type("Response", (), {"content": raw_content})()
+
+    context = make_context(
+        "candidate" if agent_id == "evaluation" else agent_id
+    )
+    if agent_id == "evaluation":
+        agent = JobOfferEvaluationAgent.__new__(JobOfferEvaluationAgent)
+        agent.llm = RawLLM()
+        call = lambda: asyncio.run(agent.evaluate_offer(context))
+    else:
+        agent_type = HRAgent if agent_id == "employer" else CandidateAgent
+        reasoning_agent = agent_type.__new__(agent_type)
+        reasoning_agent.llm = RawLLM()
+        adapter = JobOfferReasoningAdapter.__new__(JobOfferReasoningAdapter)
+        adapter.hr_agent = reasoning_agent if agent_id == "employer" else None
+        adapter.candidate_agent = reasoning_agent if agent_id == "candidate" else None
+        call = lambda: asyncio.run(adapter.generate_turn(context))
+
+    with pytest.raises(ValueError) as error:
+        call()
+    assert "PRIVATE_RAW_MODEL_RESPONSE" not in str(error.value)
+
+
+@pytest.mark.parametrize("agent_type", [HRAgent, CandidateAgent])
+def test_job_offer_reasoning_rejects_incomplete_or_extra_response_contract(agent_type):
+    agent = agent_type.__new__(agent_type)
+    valid_response = {
+        "action": "counter",
+        "offer": make_offer(),
+        "message": "Here is a counteroffer.",
+        "reasoning": "The terms need revision.",
+        "stance": "collaborative",
+    }
+    assert set(agent.validate_response(valid_response)) == set(valid_response)
+
+    with pytest.raises(ValueError, match="missing fields"):
+        agent.validate_response({key: value for key, value in valid_response.items() if key != "reasoning"})
+
+    with pytest.raises(ValueError, match="unsupported fields"):
+        agent.validate_response({**valid_response, "unexpected": True})
+
+    with pytest.raises(ValueError, match="missing fields"):
+        agent.validate_response({
+            **valid_response,
+            "offer": {"base_salary": 100000},
+        })
+
+    with pytest.raises(ValueError, match="null for accept/reject"):
+        agent.validate_response({
+            **valid_response,
+            "action": "accept",
+        }, current_offer=make_offer())
+
+
+@pytest.mark.parametrize("agent_type", [HRAgent, CandidateAgent])
+def test_job_offer_reasoning_rejects_non_finite_offer_values(agent_type):
+    agent = agent_type.__new__(agent_type)
+    offer = make_offer(base_salary=float("nan"))
+    response = {
+        "action": "counter",
+        "offer": offer,
+        "message": "Here is a counteroffer.",
+        "reasoning": "The terms need revision.",
+        "stance": "collaborative",
+    }
+    with pytest.raises(ValueError, match="finite number"):
+        agent.validate_response(response)
+
+
+def test_job_offer_evaluator_requires_decision_and_reasoning_only():
+    evaluator = JobOfferEvaluationAgent.__new__(JobOfferEvaluationAgent)
+    assert evaluator.validate_result({
+        "decision": "counteroffer",
+        "reasoning": "The offer needs revision.",
+    }) == {
+        "decision": "counter",
+        "reasoning": "The offer needs revision.",
+    }
+
+    with pytest.raises(ValueError, match="missing fields"):
+        evaluator.validate_result({"decision": "accept"})
+    with pytest.raises(ValueError, match="unsupported fields"):
+        evaluator.validate_result({
+            "decision": "accept",
+            "reasoning": "The offer is suitable.",
+            "offer": make_offer(),
+        })
+    with pytest.raises(ValueError, match="reasoning must be a string"):
+        evaluator.validate_result({
+            "decision": "accept",
+            "reasoning": 1,
+        })
+
+
+def test_job_offer_evaluator_cannot_accept_an_incomplete_offer(monkeypatch):
+    class Response:
+        content = '{"decision":"accept","reasoning":"Looks good."}'
+
+    class StubLLM:
+        calls = 0
+
+        async def ainvoke(self, prompt):
+            self.calls += 1
+            return Response()
+
+    monkeypatch.setenv("LLM_MAX_ATTEMPTS", "2")
+    context = make_context("candidate")
+    evaluator = JobOfferEvaluationAgent.__new__(JobOfferEvaluationAgent)
+    evaluator.llm = StubLLM()
+
+    with pytest.raises(ValueError, match="missing fields"):
+        asyncio.run(evaluator.evaluate_offer(context))
+    assert evaluator.llm.calls == 2
+
+
+def test_job_offer_evaluator_retries_malformed_output_with_validation_feedback(monkeypatch):
+    class Response:
+        def __init__(self, content):
+            self.content = content
+
+    class StubLLM:
+        prompts = []
+        responses = iter([
+            Response("not JSON"),
+            Response('{"decision":"counter","reasoning":"More terms are needed."}'),
+        ])
+
+        async def ainvoke(self, prompt):
+            self.prompts.append(prompt)
+            return next(self.responses)
+
+    monkeypatch.setenv("LLM_MAX_ATTEMPTS", "2")
+    context = make_context("candidate")
+    evaluator = JobOfferEvaluationAgent.__new__(JobOfferEvaluationAgent)
+    evaluator.llm = StubLLM()
+
+    result = asyncio.run(evaluator.evaluate_offer(context))
+
+    assert result["decision"] == "counter"
+    assert len(evaluator.llm.prompts) == 2
+    assert "previous Evaluation Agent response was invalid" in evaluator.llm.prompts[1]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("remote_days", 2.5), ("vacation_days", 20.5), ("base_salary", 10**400)],
+)
+def test_job_offer_numeric_and_day_constraints_are_validated(field, value):
+    offer = make_offer(**{field: value})
+    expected_error = "whole number" if field != "base_salary" else "finite number"
+    with pytest.raises(ValueError, match=expected_error):
+        from app.job_offer.structured_output import validate_job_offer
+
+        validate_job_offer(offer)
+
+
 @pytest.mark.parametrize(
     ("agent_id", "agent_type", "own_goal", "own_constraint", "other_goal"),
     [
@@ -376,6 +592,13 @@ def test_hr_and_candidate_prompts_receive_progress_without_other_private_data(
     context["history"] = history
     context["current_offer"] = history[-1]["offer"]
     context["current_offer_agent_id"] = history[-1]["agent_id"]
+    context["strategy"] = {
+        "job_offer": {
+            "enabled": True,
+            "candidate_minimum_salary": 987654,
+            "employer_maximum_salary": 1234567,
+        }
+    }
     context["offer_evaluation"] = {
         "decision": "counter",
         "reasoning": "private evaluator reasoning",
@@ -424,6 +647,14 @@ def test_hr_and_candidate_prompts_receive_progress_without_other_private_data(
     assert "joining_bonus" in prompt
     assert "remote_days" in prompt
     assert "vacation_days" in prompt
+    if agent_id == "employer":
+        assert '"employer_maximum_salary": 1234567' in prompt
+        assert "candidate_minimum_salary" not in prompt
+        assert "hard maximum" in prompt
+    else:
+        assert '"candidate_minimum_salary": 987654' in prompt
+        assert "employer_maximum_salary" not in prompt
+        assert "hard minimum" in prompt
     assert "850000" not in prompt
     assert "950000" not in prompt
     assert "40000" not in prompt
@@ -679,10 +910,11 @@ def test_evaluator_receives_minimal_context_without_private_profiles_or_reasonin
 
     assert safe["agent"]["goals"] == ["candidate private goal"]
     assert safe["agent"]["constraints"] == ["candidate private constraint"]
+    assert safe["agent"]["personality"] == "candidate private personality"
     assert safe["agent"]["id"] == "candidate"
     assert safe["agent"]["name"] == "Candidate"
     assert safe["agent"]["role"] == "Job candidate"
-    assert "personality" not in safe["agent"]
+    assert "employer private personality" not in str(safe)
     assert "private_context" not in safe["agent"]
     assert "employer private goal" not in str(safe)
     assert "private_context" not in str(safe)
@@ -697,6 +929,84 @@ def test_evaluator_receives_minimal_context_without_private_profiles_or_reasonin
     assert "offer_fields" not in safe
     assert "negotiation_id" not in safe
     assert context == original
+
+
+def test_evaluator_reasoning_and_history_reasoning_are_not_projected():
+    private_value = "EVALUATOR_PRIVATE_MINIMUM_987654"
+    context = make_context("candidate")
+    context["offer_evaluation"] = {
+        "decision": "counter",
+        "reasoning": f"The candidate's private minimum is {private_value}.",
+    }
+    context["history"][0]["reasoning"] = (
+        f"Internal assessment mentions {private_value}."
+    )
+
+    for projection in (reasoning_context(context), evaluation_context(context)):
+        if "offer_evaluation" in projection:
+            assert projection["offer_evaluation"] == {"decision": "counter"}
+        assert "reasoning" not in projection["history"][0]
+        assert private_value not in str(projection)
+
+
+@pytest.mark.parametrize(
+    ("agent_id", "own_field", "other_field", "own_value", "other_value"),
+    [
+        ("candidate", "candidate_minimum_salary", "employer_maximum_salary", 90000, 180000),
+        ("employer", "employer_maximum_salary", "candidate_minimum_salary", 140000, 70000),
+    ],
+)
+def test_job_offer_projections_include_only_active_reservation(
+    agent_id, own_field, other_field, own_value, other_value
+):
+    context = make_context(agent_id)
+    context["strategy"] = {
+        "job_offer": {
+            "enabled": True,
+            own_field: own_value,
+            other_field: other_value,
+        }
+    }
+    original = copy.deepcopy(context)
+
+    reasoning = reasoning_context(context)
+    evaluation = evaluation_context(context)
+
+    expected = {"job_offer": {"enabled": True, own_field: own_value}}
+    assert reasoning["agent"]["strategy"] == expected
+    assert evaluation["agent"]["strategy"] == expected
+    assert other_field not in str(reasoning)
+    assert other_field not in str(evaluation)
+    assert context == original
+
+
+def test_job_offer_per_agent_strategy_overrides_root_without_exposing_other_bound():
+    context = make_context("candidate")
+    context["strategy"] = {
+        "job_offer": {
+            "enabled": True,
+            "candidate_minimum_salary": 90000,
+            "employer_maximum_salary": 180000,
+        }
+    }
+    context["agent"]["strategy"] = {
+        "job_offer": {
+            "enabled": True,
+            "candidate_minimum_salary": 100000,
+            "employer_maximum_salary": 160000,
+        }
+    }
+
+    safe = evaluation_context(context)
+
+    assert safe["agent"]["strategy"] == {
+        "job_offer": {
+            "enabled": True,
+            "candidate_minimum_salary": 100000,
+        }
+    }
+    assert "employer_maximum_salary" not in str(safe)
+    assert "160000" not in str(safe)
 
 
 def test_evaluation_agent_builds_prompt_from_safe_projection():
@@ -730,6 +1040,13 @@ def test_evaluation_agent_builds_prompt_from_safe_projection():
     context["history"] = history
     context["current_offer"] = history[-1]["offer"]
     context["current_offer_agent_id"] = "employer"
+    context["strategy"] = {
+        "job_offer": {
+            "enabled": True,
+            "candidate_minimum_salary": 100000,
+            "employer_maximum_salary": 200000,
+        }
+    }
     original = copy.deepcopy(context)
     reasoning_progress = reasoning_context(context)["offer_progress"]
     evaluation_progress = evaluation_context(context)["offer_progress"]
@@ -748,7 +1065,10 @@ def test_evaluation_agent_builds_prompt_from_safe_projection():
     assert "candidate private goal" in evaluator.llm.prompt
     assert "candidate private constraint" in evaluator.llm.prompt
     assert "employer private goal" not in evaluator.llm.prompt
-    assert "candidate private personality" not in evaluator.llm.prompt
+    assert "candidate private personality" in evaluator.llm.prompt
+    assert '"candidate_minimum_salary": 100000' in evaluator.llm.prompt
+    assert "200000" not in evaluator.llm.prompt
+    assert "treat that reservation as a hard bound" in evaluator.llm.prompt
     assert "candidate secret" not in evaluator.llm.prompt
     assert "private reasoning from the previous turn" not in evaluator.llm.prompt
     assert "PRIVATE_REASONING" not in evaluator.llm.prompt
@@ -768,7 +1088,7 @@ def test_evaluation_agent_builds_prompt_from_safe_projection():
     assert '"first_offer" means it counted one offer' in evaluator.llm.prompt
     assert "A null previous_offer alone" in evaluator.llm.prompt
     assert "does not distinguish" in evaluator.llm.prompt
-    assert "personality" not in evaluator.llm.prompt.lower()
+    assert "employer private personality" not in evaluator.llm.prompt
     assert "Here is our offer" in evaluator.llm.prompt
     assert "public-action-id" in evaluator.llm.prompt
     for field in (
@@ -780,3 +1100,239 @@ def test_evaluation_agent_builds_prompt_from_safe_projection():
     ):
         assert field in evaluator.llm.prompt
     assert context == original
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "My minimum salary is 200000.",
+        "My minimum salary is 200,000.",
+        "My minimum salary is 200000.0.",
+        "My reservation is $200,000.00.",
+        "Our salary cap is INR 200,000.",
+    ],
+)
+def test_job_offer_privacy_validator_rejects_formatted_private_values(message):
+    with pytest.raises(PrivateStrategyDisclosureError) as error:
+        validate_public_text_privacy(message, [200000])
+
+    assert str(error.value) == (
+        "The public message contains confidential strategy information."
+    )
+    assert "200000" not in str(error.value)
+
+
+def test_job_offer_privacy_validator_allows_public_terms_and_unrelated_numbers():
+    validate_public_text_privacy(
+        "I appreciate the current salary of $200,000.",
+        [200000],
+        public_offers=[make_offer(base_salary=200000)],
+    )
+    validate_public_text_privacy(
+        "I have 200000 shares in a public fund.",
+        [200000],
+    )
+
+
+def test_job_offer_privacy_validator_ignores_missing_optional_values():
+    validate_public_text_privacy(
+        "My minimum salary is 200000.",
+        [None, float("nan"), float("inf")],
+    )
+
+
+@pytest.mark.parametrize(
+    "formatted_salary",
+    [
+        "€200,000",
+        "£200,000.00",
+        "₹200,000",
+        "$200,000",
+        "€ 200,000.00",
+        "£ 200,000.00",
+        "₹ 200,000.00",
+        "$ 200,000.00",
+    ],
+)
+def test_job_offer_privacy_validator_extracts_currency_prefixed_values(
+    formatted_salary,
+):
+    with pytest.raises(PrivateStrategyDisclosureError):
+        validate_public_text_privacy(
+            f"My minimum salary is {formatted_salary}.",
+            [200000],
+        )
+
+
+@pytest.mark.parametrize(
+    "formatted_salary",
+    [
+        "€200,000",
+        "£200,000.00",
+        "₹200,000",
+        "$200,000",
+        "€ 200,000.00",
+        "£ 200,000.00",
+        "₹ 200,000.00",
+        "$ 200,000.00",
+    ],
+)
+def test_job_offer_privacy_validator_allows_public_currency_salary_offers(
+    formatted_salary,
+):
+    validate_public_text_privacy(
+        f"We can offer {formatted_salary} base salary.",
+        [200000],
+        public_offers=[make_offer(base_salary=200000)],
+    )
+
+
+@pytest.mark.parametrize(
+    ("agent_id", "private_key", "private_value", "other_key", "other_value"),
+    [
+        ("candidate", "candidate_min_salary", 987654, "employer_max_salary", 1789012),
+        ("employer", "employer_max_salary", 1789012, "candidate_min_salary", 987654),
+    ],
+)
+def test_job_offer_private_parameter_aliases_are_removed_from_prompts(
+    agent_id, private_key, private_value, other_key, other_value
+):
+    from app.services.negotiation_service import (
+        _include_reasoning,
+        _public_parameters,
+    )
+
+    context = make_context(agent_id)
+    context["parameters"].update({
+        private_key: private_value,
+        other_key: other_value,
+    })
+
+    for projection in (reasoning_context(context), evaluation_context(context)):
+        assert projection["parameters"] == {"role": "Engineer"}
+        strategy = projection["agent"]["strategy"]["job_offer"]
+        expected_field = (
+            "candidate_minimum_salary"
+            if agent_id == "candidate"
+            else "employer_maximum_salary"
+        )
+        unexpected_field = (
+            "employer_maximum_salary"
+            if agent_id == "candidate"
+            else "candidate_minimum_salary"
+        )
+        assert strategy[expected_field] == private_value
+        assert unexpected_field not in strategy
+        assert str(other_value) not in str(projection)
+    assert _public_parameters(context) == {"role": "Engineer"}
+    assert not _include_reasoning(context)
+
+
+@pytest.mark.parametrize(
+    ("agent_id", "private_key", "private_value", "private_field", "private_text"),
+    [
+        (
+            "candidate",
+            "candidate_minimum_salary",
+            987654,
+            "message",
+            "My minimum salary is 987,654.",
+        ),
+        (
+            "employer",
+            "employer_maximum_salary",
+            1789012,
+            "message",
+            "Our confidential salary cap is $1,789,012.00.",
+        ),
+        (
+            "candidate",
+            "candidate_minimum_salary",
+            987654,
+            "stance",
+            "My minimum salary is 987,654.",
+        ),
+    ],
+)
+def test_job_offer_privacy_violation_retries_and_accepts_corrected_message(
+    monkeypatch, agent_id, private_key, private_value, private_field, private_text
+):
+    class Response:
+        def __init__(self, content):
+            self.content = json.dumps(content)
+
+    class StubLLM:
+        def __init__(self):
+            self.prompts = []
+            rejected_response = {
+                "action": "counter",
+                "offer": make_offer(base_salary=110000),
+                "message": "I would like to discuss the complete package.",
+                "reasoning": "Revise the package.",
+                "stance": "collaborative",
+            }
+            rejected_response[private_field] = private_text
+            self.responses = iter([
+                rejected_response,
+                {
+                    "action": "counter",
+                    "offer": make_offer(base_salary=110000),
+                    "message": "I would like to discuss the complete package.",
+                    "reasoning": "The package has room to improve.",
+                    "stance": "collaborative",
+                },
+            ])
+
+        async def ainvoke(self, prompt):
+            self.prompts.append(prompt)
+            return Response(next(self.responses))
+
+    monkeypatch.setenv("LLM_MAX_ATTEMPTS", "2")
+    context = make_context(agent_id)
+    context["parameters"][private_key] = private_value
+    target_agent_type = HRAgent if agent_id == "employer" else CandidateAgent
+    target_agent = target_agent_type.__new__(target_agent_type)
+    target_agent.llm = StubLLM()
+    adapter = JobOfferReasoningAdapter.__new__(JobOfferReasoningAdapter)
+    adapter.hr_agent = target_agent if agent_id == "employer" else None
+    adapter.candidate_agent = target_agent if agent_id == "candidate" else None
+
+    result = asyncio.run(adapter.generate_turn(context))
+
+    assert result["action"] == "counter"
+    assert len(target_agent.llm.prompts) == 2
+    assert PRIVACY_RETRY_FEEDBACK in target_agent.llm.prompts[1]
+    assert str(private_value) not in PRIVACY_RETRY_FEEDBACK
+
+
+def test_candidate_privacy_retry_exhaustion_does_not_accept_offer(monkeypatch):
+    class Response:
+        content = json.dumps({
+            "action": "accept",
+            "offer": None,
+            "message": "My minimum salary is 987,654.",
+            "reasoning": "The offer is acceptable.",
+            "stance": "collaborative",
+        })
+
+    class StubLLM:
+        calls = 0
+
+        async def ainvoke(self, prompt):
+            self.calls += 1
+            return Response()
+
+    monkeypatch.setenv("LLM_MAX_ATTEMPTS", "2")
+    context = make_context("candidate")
+    context["current_offer"] = make_offer()
+    context["parameters"]["candidate_minimum_salary"] = 987654
+    candidate = CandidateAgent.__new__(CandidateAgent)
+    candidate.llm = StubLLM()
+    adapter = JobOfferReasoningAdapter.__new__(JobOfferReasoningAdapter)
+    adapter.hr_agent = None
+    adapter.candidate_agent = candidate
+
+    with pytest.raises(PrivateStrategyDisclosureError):
+        asyncio.run(adapter.generate_turn(context))
+
+    assert candidate.llm.calls == 2

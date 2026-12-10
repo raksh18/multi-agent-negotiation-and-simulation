@@ -5,6 +5,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.job_offer.structured_output import JOB_OFFER_PRIVATE_PARAMETER_KEYS
+from app.services.strategy_service import job_offer_reservation_limit
 from app.services.offer_progress import analyze_offer_progress
 
 
@@ -82,14 +84,70 @@ def _public_history(history: Any) -> list[dict[str, Any]]:
     ]
 
 
-def _evaluator_profile(agent: Any) -> dict[str, Any]:
+def _authorized_strategy(
+    agent: Any,
+    state: dict[str, Any],
+) -> dict[str, Any] | None:
+    if not isinstance(agent, dict):
+        return None
+
+    agent_id = agent.get("id")
+    field = {
+        "candidate": "candidate_minimum_salary",
+        "employer": "employer_maximum_salary",
+    }.get(agent_id)
+    if field is None:
+        return None
+
+    reservation_state = dict(state)
+    participants = state.get("agents")
+    participants = list(participants) if isinstance(participants, list) else []
+    matching_agent = next(
+        (
+            index
+            for index, participant in enumerate(participants)
+            if isinstance(participant, dict)
+            and participant.get("id") == agent_id
+        ),
+        None,
+    )
+    if matching_agent is None:
+        participants.append(agent)
+    else:
+        participants[matching_agent] = agent
+    reservation_state["agents"] = participants
+
+    limit = job_offer_reservation_limit(reservation_state, agent_id)
+    if limit is None:
+        return None
+
+    return {"job_offer": {"enabled": True, field: deepcopy(limit)}}
+
+
+def _public_parameters(parameters: Any) -> dict[str, Any]:
+    if not isinstance(parameters, dict):
+        return {}
+    safe = deepcopy(parameters)
+    for name in JOB_OFFER_PRIVATE_PARAMETER_KEYS:
+        safe.pop(name, None)
+    return safe
+
+
+def _evaluator_profile(
+    agent: Any,
+    state: dict[str, Any],
+) -> dict[str, Any]:
     if not isinstance(agent, dict):
         return {}
-    return {
+    profile = {
         key: deepcopy(agent[key])
-        for key in ("id", "name", "role", "goals", "constraints")
+        for key in ("id", "name", "role", "goals", "constraints", "personality")
         if key in agent
     }
+    strategy = _authorized_strategy(agent, state)
+    if strategy is not None:
+        profile["strategy"] = strategy
+    return profile
 
 
 def _evaluation_summary(evaluation: Any) -> Any:
@@ -137,6 +195,14 @@ def reasoning_context(context: dict[str, Any]) -> dict[str, Any]:
             "offer_evaluation",
         ),
     )
+    if isinstance(safe.get("agent"), dict):
+        active_agent = deepcopy(safe["agent"])
+        strategy = _authorized_strategy(active_agent, context)
+        active_agent.pop("strategy", None)
+        if strategy is not None:
+            active_agent["strategy"] = strategy
+        safe["agent"] = active_agent
+    safe["parameters"] = _public_parameters(safe.get("parameters"))
     safe["agents"] = _public_agents(safe.get("agents"))
     safe["history"] = _public_history(safe.get("history"))
     for key in ("evaluation", "offer_evaluation"):
@@ -162,7 +228,8 @@ def evaluation_context(context: dict[str, Any]) -> dict[str, Any]:
             "history",
         ),
     )
-    safe["agent"] = _evaluator_profile(safe.get("agent"))
+    safe["agent"] = _evaluator_profile(safe.get("agent"), context)
+    safe["parameters"] = _public_parameters(safe.get("parameters"))
     safe["agents"] = _public_agents(safe.get("agents"))
     safe["history"] = _public_history(safe.get("history"))
     return _with_offer_progress(safe)

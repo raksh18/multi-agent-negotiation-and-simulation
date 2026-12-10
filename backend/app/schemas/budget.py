@@ -12,14 +12,31 @@ def _reject_boolean_amount(value: Any) -> Any:
     return value
 
 
+def _reject_non_numeric_amount(value: Any) -> Any:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("Monetary amounts must be numeric")
+    return value
+
+
+def _validate_category_name(value: Any) -> Any:
+    if not isinstance(value, str) or not value.strip() or value != value.strip():
+        raise ValueError("Category names must be non-empty and have no surrounding whitespace")
+    return value
+
+
+CategoryName = Annotated[str, BeforeValidator(_validate_category_name)]
 BudgetAmount = Annotated[float, BeforeValidator(_reject_boolean_amount)]
 BudgetOfferValue = Annotated[float | str, BeforeValidator(_reject_boolean_amount)]
-BudgetOffer = dict[str, BudgetAmount]
+BudgetOffer = dict[CategoryName, BudgetAmount]
+StrictBudgetAmount = Annotated[float, BeforeValidator(_reject_non_numeric_amount)]
+StrictBudgetOffer = dict[CategoryName, StrictBudgetAmount]
 
 
 class CategoryRule(BaseModel):
     """A budget category and its optional spending limits."""
-    name: str = Field(min_length=1)
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    name: CategoryName = Field(min_length=1)
     min_amount: BudgetAmount = Field(default=0, ge=0)
     max_amount: BudgetAmount | None = Field(default=None, ge=0)
 
@@ -38,7 +55,7 @@ class BudgetRequest(BaseModel):
 
 
 class CategoryAllocation(BaseModel):
-    category: str
+    category: CategoryName
     amount: BudgetAmount = Field(ge=0)
     reasoning: str
 
@@ -82,7 +99,7 @@ class AgentTurn(BaseModel):
     message: str = Field(min_length=1)
     reasoning: str
     stance: str                           # e.g. firm / flexible / conceding / accepting / rejecting
-    offer: BudgetOffer | None = None
+    offer: StrictBudgetOffer | None = None
 
 
 class HistoryItem(BaseModel):

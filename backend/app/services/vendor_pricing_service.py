@@ -106,6 +106,9 @@ def start_vendor_pricing(data: VendorPricingStartRequest) -> dict:
                 processed_client_actions=[],
                 negotiation_visibility="private",
                 user_agent_id=None,
+                strategy={
+                    "vendor_pricing": data.strategy.model_dump(exclude_none=True)
+                } if data.strategy is not None else None,
             )
             child_sessions.append(state)
             vendor_sessions.append({

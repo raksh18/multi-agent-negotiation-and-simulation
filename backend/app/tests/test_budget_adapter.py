@@ -38,6 +38,95 @@ def test_maps_context():
     assert agent.name == "Finance Lead" and agent.personality == "risk-averse"
 
 
+def test_budget_debug_logs_safe_metadata_without_private_context(monkeypatch, caplog):
+    sentinel = "PRIVATE_CATEGORY_LIMIT_SENTINEL_734921"
+    context = {
+        **CTX,
+        "negotiation_id": "budget-session-123",
+        "strategy": {
+            "project_budget": {
+                "category_limits": {"dev": {"min": sentinel, "max": 800}},
+            }
+        },
+    }
+    monkeypatch.setenv("BUDGET_DEBUG_CONTEXT", "1")
+    caplog.set_level("INFO", logger="app.integrations.budget_adapter")
+
+    budget_adapter._debug(context)
+
+    assert "event=project_budget_context_debug" in caplog.text
+    assert "scenario_id=project-budget" in caplog.text
+    assert "agent_id=finance" in caplog.text
+    assert "negotiation_id=budget-session-123" in caplog.text
+    assert sentinel not in caplog.text
+
+
+def test_budget_context_receives_effective_limits_for_active_agent_only():
+    active_agent = {
+        **CTX["agent"],
+        "strategy": {
+            "project_budget": {
+                "enabled": True,
+                "category_limits": {"dev": {"min": 300, "max": 800}},
+            }
+        },
+    }
+    context = {
+        **CTX,
+        "agent": active_agent,
+        "agents": [
+            {
+                "id": "project-manager",
+                "strategy": {
+                    "project_budget": {
+                        "enabled": True,
+                        "category_limits": {"dev": {"min": 400, "max": 700}},
+                    }
+                },
+            }
+        ],
+        "offer_fields": [
+            {"key": "dev", "type": "number"},
+            {"key": "ops", "type": "number"},
+        ],
+        "parameters": {
+            **CTX["parameters"],
+            "category_limits": {"dev": {"min": 100, "max": 950}},
+        },
+        "strategy": {
+            "project_budget": {
+                "category_limits": {"dev": {"min": 200, "max": 900}},
+            }
+        },
+    }
+
+    budget_context, agent = context_to_budget(context)
+    dev = next(category for category in budget_context.categories if category.name == "dev")
+    prompt = agent._user(budget_context, None)
+
+    assert (dev.min_amount, dev.max_amount) == (300, 800)
+    assert "dev: minimum 300.0, maximum 800.0" in prompt
+    assert "maximum 700.0" not in prompt
+
+
+def test_budget_context_does_not_coerce_numeric_strings_in_offers():
+    context = {
+        **CTX,
+        "current_offer": {"dev": "700", "ops": 300},
+        "history": [
+            {
+                **CTX["history"][0],
+                "offer": {"dev": "700", "ops": 300},
+            }
+        ],
+    }
+
+    budget_context, _ = context_to_budget(context)
+
+    assert budget_context.last_offer is None
+    assert budget_context.history[0].offer is None
+
+
 def test_maps_orchestrator_history_and_counteroffer_without_mutating_context():
     history = []
     manager = HistoryManager()

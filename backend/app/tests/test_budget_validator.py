@@ -38,6 +38,135 @@ def test_max_exceeded_and_unknown_and_missing():
     assert any("'ops' is missing" in e or "Category 'ops' is missing" in e for e in r.errors)
 
 
+def test_category_rules_match_exact_names_and_reject_case_variant_duplicates():
+    rule = [CategoryRule(name="dev", min_amount=0, max_amount=100)]
+
+    case_variant = validate_offer({"Dev": 100}, 100, rule)
+    mixed_case_duplicate = validate_offer({"dev": 50, "Dev": 50}, 100, rule)
+
+    assert not case_variant.valid
+    assert any("not an allowed category" in error for error in case_variant.errors)
+    assert any("Category 'dev' is missing" in error for error in case_variant.errors)
+    assert not mixed_case_duplicate.valid
+    assert any(
+        "not an allowed category" in error
+        for error in mixed_case_duplicate.errors
+    )
+
+
+@pytest.mark.parametrize("category", ["", " ", "\t\n", " dev "])
+def test_blank_or_surrounding_whitespace_category_names_are_invalid(category):
+    result = validate_offer({category: 100}, 100)
+
+    assert not result.valid
+    assert any("Category names must be non-empty" in error for error in result.errors)
+
+
+@pytest.mark.parametrize("category", ["", " ", "\t\n", " dev "])
+def test_budget_schemas_reject_blank_or_padded_category_names(category):
+    with pytest.raises(ValidationError):
+        CategoryRule(name=category)
+    with pytest.raises(ValidationError):
+        CategoryAllocation(
+            category=category,
+            amount=100,
+            reasoning="Project work",
+        )
+    with pytest.raises(ValidationError):
+        ValidateRequest(total_budget=100, offer={category: 100})
+    with pytest.raises(ValidationError):
+        AgentTurn(
+            action="offer",
+            message="Proposal",
+            reasoning="Fits the budget",
+            stance="firm",
+            offer={category: 100},
+        )
+
+
+@pytest.mark.parametrize(
+    ("offer", "expected_valid"),
+    [
+        ({"dev": 10, "ops": 90}, True),
+        ({"dev": 20, "ops": 80}, True),
+        ({"dev": 9.99, "ops": 90.01}, False),
+        ({"dev": 20.01, "ops": 79.99}, False),
+    ],
+)
+def test_category_bounds_are_enforced_to_the_cent(offer, expected_valid):
+    rules = [
+        CategoryRule(name="dev", min_amount=10, max_amount=20),
+        CategoryRule(name="ops", min_amount=0),
+    ]
+
+    result = validate_offer(offer, 100, rules)
+
+    assert result.valid is expected_valid
+    assert round(result.total_allocated, 2) == 100
+
+
+@pytest.mark.parametrize(
+    ("dev_amount", "expected_valid"),
+    [
+        (9.994, False),
+        (9.995, True),
+        (20.004, True),
+        (20.005, False),
+    ],
+)
+def test_category_boundary_values_are_normalized_to_cents(dev_amount, expected_valid):
+    result = validate_offer(
+        {"dev": dev_amount, "ops": 100 - dev_amount},
+        100,
+        [
+            CategoryRule(name="dev", min_amount=10, max_amount=20),
+            CategoryRule(name="ops", min_amount=0),
+        ],
+    )
+
+    assert result.valid is expected_valid
+    assert round(result.total_allocated, 2) == 100
+
+
+@pytest.mark.parametrize("field", ["min_amount", "max_amount"])
+@pytest.mark.parametrize(
+    "value",
+    [float("nan"), float("inf"), float("-inf")],
+    ids=["nan", "positive-infinity", "negative-infinity"],
+)
+def test_category_rules_reject_non_finite_bounds(field, value):
+    with pytest.raises(ValidationError):
+        CategoryRule(name="dev", **{field: value})
+
+
+@pytest.mark.parametrize("amount", [10.01, 20.01])
+def test_finite_decimal_category_boundaries_round_half_up_to_cents(amount):
+    result = validate_offer(
+        {"dev": amount, "ops": 100 - amount},
+        100,
+        [
+            CategoryRule(name="dev", min_amount=10.005, max_amount=20.005),
+            CategoryRule(name="ops", min_amount=0),
+        ],
+    )
+
+    assert result.valid
+    assert round(result.total_allocated, 2) == 100
+
+
+def test_total_budget_keeps_its_separate_one_cent_rounding_tolerance():
+    assert validate_offer({"single": 99.99}, 100).valid
+    assert validate_offer({"single": 100.01}, 100).valid
+
+    below = validate_offer({"single": 99.98}, 100)
+    assert not below.valid
+    assert below.difference == 0.02
+
+    above = validate_offer({"single": 100.02}, 100)
+    assert not above.valid
+    assert above.difference == -0.02
+
+
 def test_negative_amount():
     assert not validate_offer({"dev": -10, "ops": 1010}, 1000, RULES).valid
 
@@ -149,6 +278,23 @@ def test_budget_schemas_preserve_valid_numeric_amount_formats(amount):
 
     assert request.total_budget == float(amount)
     assert request.offer["development"] == float(amount)
+
+
+def test_agent_turn_rejects_numeric_string_output():
+    with pytest.raises(ValidationError, match="Monetary amounts must be numeric"):
+        AgentTurn(
+            action="offer",
+            message="Proposal",
+            reasoning="Fits the budget",
+            stance="firm",
+            offer={"development": "100"},
+        )
+
+
+def test_invalid_category_amount_is_reported_without_comparison_error():
+    result = validate_offer({"dev": "100", "ops": 900}, 1000, RULES)
+    assert not result.valid
+    assert any("'dev' must be a finite number" in error for error in result.errors)
 
 
 @pytest.mark.parametrize("amount", [float("nan"), float("inf"), float("-inf")])

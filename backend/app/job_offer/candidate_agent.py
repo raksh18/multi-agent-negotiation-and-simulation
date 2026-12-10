@@ -4,10 +4,17 @@ load_dotenv()
 
 import json
 import os
-import math
 
-from langchain_google_genai import ChatGoogleGenerativeAI
-from app.job_offer.config import job_offer_model
+from app.job_offer.config import (
+    create_job_offer_models,
+    invoke_validated_job_offer_response,
+)
+from app.job_offer.structured_output import (
+    job_offer_private_values,
+    parse_json_object,
+    validate_job_offer,
+    validate_public_text_privacy,
+)
 
 
 class CandidateAgent:
@@ -32,11 +39,8 @@ class CandidateAgent:
                 "GEMINI_API_KEY is missing. Add it to your .env file."
             )
 
-        self.llm = ChatGoogleGenerativeAI(
-            model=job_offer_model(),
-            google_api_key=api_key,
-            temperature=0.2,
-        )
+        self.models = create_job_offer_models(api_key)
+        self.llm = self.models[0]
 
     async def generate_turn(self, context: dict) -> dict:
         """Generate the candidate's next negotiation action."""
@@ -61,6 +65,9 @@ negotiation preferences. Distinguish qualitative profile information from
 explicit numerical details. Do not invent a competing-offer amount, deadline,
 salary expectation, personal constraint, or other missing numerical detail.
 If an important number was not supplied, acknowledge that it is unavailable.
+If your active profile contains an enabled candidate_minimum_salary strategy,
+treat it as a hard minimum for any offer you accept. Keep private strategy
+values out of your public message.
 
 Job details:
 {json.dumps(parameters, indent=2)}
@@ -155,41 +162,36 @@ Return ONLY valid JSON with exactly these keys:
 Return no Markdown or additional text.
 """
 
-        response = await self.llm.ainvoke(prompt)
-
-        content = response.content
-
-        if isinstance(content, list):
-            content = "".join(
-                item.get("text", "")
-                if isinstance(item, dict)
-                else str(item)
-                for item in content
+        def validate_response_content(content):
+            result = self.validate_response(
+                parse_json_object(content, "Candidate Agent"),
+                current_offer,
             )
-
-        content = content.strip()
-
-        if content.startswith("```"):
-            content = content.split("\n", 1)[-1]
-            content = content.rsplit("```", 1)[0].strip()
-
-        try:
-            result = json.loads(content)
-        except json.JSONDecodeError as exc:
-            raise ValueError(
-                f"Candidate Agent returned invalid JSON: {content}"
-            ) from exc
-
-        result = self.validate_response(result, current_offer)
-
-        if evaluation_decision is not None:
-            if result["action"] != evaluation_decision:
+            private_values = job_offer_private_values(context, "candidate")
+            public_offers = [
+                offer
+                for offer in (current_offer, result["offer"])
+                if isinstance(offer, dict)
+            ]
+            for public_text in (result["message"], result["stance"]):
+                validate_public_text_privacy(
+                    public_text,
+                    private_values,
+                    public_offers=public_offers,
+                )
+            if evaluation_decision is not None and result["action"] != evaluation_decision:
                 raise ValueError(
                     "Candidate Agent action conflicts with "
                     "Offer Evaluation Agent decision."
                 )
+            return result
 
-        return result
+        return await invoke_validated_job_offer_response(
+            getattr(self, "models", [self.llm]),
+            prompt,
+            "Candidate Agent",
+            validate_response_content,
+        )
 
     def validate_response(
         self,
@@ -197,69 +199,63 @@ Return no Markdown or additional text.
         current_offer: dict | None = None,
     ) -> dict:
 
-        action = result.get("action")
-        offer = result.get("offer")
+        if not isinstance(result, dict):
+            raise ValueError("Candidate Agent response must be an object.")
 
-        if action not in {"counter", "accept", "reject"}:
+        action = result.get("action")
+        if not isinstance(action, str) or action not in {
+            "counter",
+            "accept",
+            "reject",
+        }:
             raise ValueError("Invalid Candidate Agent action.")
 
+        required_fields = {
+            "action",
+            "offer",
+            "message",
+            "reasoning",
+            "stance",
+        }
+        missing = required_fields - set(result)
+        extra = set(result) - required_fields
+        if missing:
+            raise ValueError(
+                "Candidate Agent response is missing fields: "
+                f"{', '.join(sorted(missing))}."
+            )
+        if extra:
+            raise ValueError(
+                "Candidate Agent response has unsupported fields: "
+                f"{', '.join(sorted(extra))}."
+            )
+
+        offer = result.get("offer")
+
         if action == "counter":
-
-            if not isinstance(offer, dict):
-                raise ValueError(
-                    "Candidate Agent must return an offer dictionary."
-                )
-
-            if set(offer) != self.OFFER_FIELDS:
-                raise ValueError(
-                    "Candidate Agent returned incorrect offer fields."
-                )
-
-            for key, value in offer.items():
-
-                if (
-                    isinstance(value, bool)
-                    or not isinstance(value, (int, float))
-                    or not math.isfinite(value)
-                ):
-                    raise ValueError(
-                        f"Invalid numeric value for {key}."
-                    )
-
-                if value < 0:
-                    raise ValueError(
-                        f"{key} cannot be negative."
-                    )
-
-            if offer["base_salary"] <= 0:
-                raise ValueError(
-                    "Base salary must be greater than zero."
-                )
-
-            if offer["bonus_percent"] > 100:
-                raise ValueError(
-                    "Bonus percentage cannot exceed 100."
-                )
-
-            if offer["remote_days"] > 7:
-                raise ValueError(
-                    "Remote days cannot exceed 7."
-                )
+            offer = validate_job_offer(offer, "Candidate offer")
+        elif offer is not None:
+            raise ValueError(
+                "Candidate Agent offer must be null for accept/reject."
+            )
 
         if action == "accept" and not current_offer:
             raise ValueError(
                 "There is no employer offer to accept."
             )
+        if action == "accept":
+            validate_job_offer(current_offer, "Employer offer")
 
-        if action in {"accept", "reject"}:
-            offer = None
+        for field in ("message", "reasoning", "stance"):
+            if not isinstance(result[field], str):
+                raise ValueError(f"Candidate Agent {field} must be a string.")
+        if not result["message"].strip():
+            raise ValueError("Candidate Agent message must not be empty.")
 
         return {
             "action": action,
             "offer": offer,
-            "message": str(result.get("message", "")),
-            "reasoning": str(result.get("reasoning", "")),
-            "stance": str(
-                result.get("stance", "collaborative")
-            ),
+            "message": result["message"],
+            "reasoning": result["reasoning"],
+            "stance": result["stance"],
         }
