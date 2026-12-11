@@ -1,4 +1,3 @@
-
 """Negotiating agent for the Project Budget Allocation scenario."""
 
 from __future__ import annotations
@@ -6,7 +5,14 @@ from __future__ import annotations
 import logging
 import os
 
-from app.schemas.budget import AgentTurn, BudgetContext, OfferEvaluation
+from pydantic import BaseModel, Field, create_model
+
+from app.schemas.budget import (
+    AgentTurn,
+    BudgetContext,
+    CategoryAllocation,
+    OfferEvaluation,
+)
 from app.services.budget_validator import fix_rounding_drift, validate_offer
 from app.services.llm import structured_call
 
@@ -148,6 +154,91 @@ class BudgetAgent:
 
         return "\n\n".join(parts)
 
+    def _build_turn_schema(self, ctx: BudgetContext) -> tuple[type[BaseModel], dict[str, str]]:
+        """Build a schema with explicit fields instead of an open-ended dict."""
+        base_fields: dict[str, tuple[object, object]] = {
+            name: (field.annotation, field)
+            for name, field in AgentTurn.model_fields.items()
+            if name != "offer"
+        }
+
+        if ctx.categories:
+            field_map: dict[str, str] = {}
+            offer_fields: dict[str, tuple[type, object]] = {}
+
+            for idx, cat in enumerate(ctx.categories):
+                safe_key = f"cat_{idx}"
+                field_map[safe_key] = cat.name
+                offer_fields[safe_key] = (
+                    float,
+                    Field(description=f"Numeric budget allocation for '{cat.name}'"),
+                )
+
+            DynamicOffer = create_model("DynamicOffer", **offer_fields)
+            DynamicTurn = create_model(
+                "DynamicAgentTurn",
+                offer=(
+                    DynamicOffer | None,
+                    Field(
+                        default=None,
+                        description="Complete budget allocation required when action is offer or counter; null for accept or reject.",
+                    ),
+                ),
+                **base_fields,
+            )
+            return DynamicTurn, field_map
+
+        FallbackTurn = create_model(
+            "FallbackAgentTurn",
+            offer=(
+                list[CategoryAllocation] | None,
+                Field(
+                    default=None,
+                    description="List of category allocations required when action is offer or counter; null for accept or reject.",
+                ),
+            ),
+            **base_fields,
+        )
+        return FallbackTurn, {}
+
+    def _normalize_turn(
+        self,
+        raw_turn: BaseModel,
+        field_map: dict[str, str],
+    ) -> AgentTurn:
+        """Convert dynamic structured response back into the standard AgentTurn model."""
+        raw_offer = getattr(raw_turn, "offer", None)
+        normalized_offer: dict[str, float] | None = None
+
+        if raw_offer is not None:
+            if field_map and isinstance(raw_offer, BaseModel):
+                dumped = raw_offer.model_dump()
+                normalized_offer = {
+                    field_map[k]: float(v)
+                    for k, v in dumped.items()
+                    if k in field_map and v is not None
+                }
+            elif isinstance(raw_offer, list):
+                normalized_offer = {
+                    item.category: float(item.amount)
+                    for item in raw_offer
+                    if getattr(item, "category", None) is not None
+                }
+            elif isinstance(raw_offer, dict):
+                normalized_offer = {
+                    str(k): float(v)
+                    for k, v in raw_offer.items()
+                    if v is not None
+                }
+
+        data = {
+            name: getattr(raw_turn, name)
+            for name in AgentTurn.model_fields
+            if name != "offer"
+        }
+        data["offer"] = normalized_offer
+        return AgentTurn.model_validate(data)
+
     def _check(
         self,
         turn: AgentTurn,
@@ -211,16 +302,19 @@ class BudgetAgent:
         self._require_project_budget_models()
 
         errors = None
+        response_schema, field_map = self._build_turn_schema(ctx)
 
         for attempt in range(self.max_attempts):
             try:
-                turn = await structured_call(
-                    AgentTurn,
+                raw_turn = await structured_call(
+                    response_schema,
                     self._system(),
                     self._user(ctx, errors, required_action),
                     model=self.model,
                     fallback_models=self.fallback_models,
                 )
+
+                turn = self._normalize_turn(raw_turn, field_map)
 
                 turn, errors = self._check(
                     turn,
@@ -304,13 +398,4 @@ class BudgetAgent:
         if not self.model:
             raise AgentTurnError(
                 "LLM_MODEL_PROJECT_BUDGET is not set. Configure it in your .env."
-            )
-        if not self.model.lower().startswith("gemini/"):
-            raise AgentTurnError(
-                "LLM_MODEL_PROJECT_BUDGET must use the Gemini provider."
-            )
-        invalid = [model for model in self.fallback_models if not model.lower().startswith("gemini/")]
-        if invalid:
-            raise AgentTurnError(
-                "LLM_FALLBACK_MODELS_PROJECT_BUDGET must contain only Gemini models."
             )
