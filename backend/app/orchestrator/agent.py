@@ -1,6 +1,7 @@
 from copy import deepcopy
 import math
 
+from app.orchestrator.deadlock import DeadlockManager
 from app.orchestrator.history_manager import HistoryManager
 from app.orchestrator.state_manager import StateManager
 from app.orchestrator.turn_manager import TurnManager
@@ -19,6 +20,7 @@ class OrchestratorAgent:
         self.state_manager = StateManager()
         self.turn_manager = TurnManager()
         self.history_manager = HistoryManager()
+        self.deadlock_manager = DeadlockManager()
 
     def start_negotiation(
         self,
@@ -164,7 +166,10 @@ class OrchestratorAgent:
                 state["status"] = "rejected"
                 state["termination_reason"] = "An agent rejected the negotiation"
             else:
+                round_before = state["current_round"]
                 self.turn_manager.advance_turn(state)
+                if state["status"] == "active" and state["current_round"] > round_before:
+                    self.deadlock_manager.on_round_closed(state, round_before, event)
             if client_action_id:
                 processed_ids.append(client_action_id)
             return {"event": deepcopy(event), "state": deepcopy(state)}
