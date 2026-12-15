@@ -17,6 +17,7 @@ from app.orchestrator.agent import (
     AgentTurnError,
     NegotiationNotFoundError,
 )
+from app.orchestrator.deadlock import deadlock_context
 from app.schemas.negotiation import (
     ClientStartEvent,
     HumanTurnEvent,
@@ -159,6 +160,7 @@ def _ai_context(
         "offer_fields": state.get("offer_fields", []),
         "evaluation": evaluation,
         "offer_evaluation": evaluation,
+        "deadlock": deadlock_context(state),
     }
 
 
@@ -363,6 +365,12 @@ async def _emit_turn_and_metrics(
         },
     ):
         return False
+
+    for notice in latest_state.get("deadlock", {}).get("notices", []):
+        if notice.get("event_timestamp") == event["timestamp"]:
+            payload = {k: v for k, v in notice.items() if k != "event_timestamp"}
+            if not await _send(websocket, payload):
+                return False
 
     return True
 
