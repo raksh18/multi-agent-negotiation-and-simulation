@@ -1,7 +1,8 @@
 import math
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from app.schemas.strategy import VendorPricingStrategy
 
 
 VENDOR_PRICING_OFFER_FIELDS = {
@@ -11,6 +12,38 @@ VENDOR_PRICING_OFFER_FIELDS = {
     "payment_terms_days",
     "warranty_months",
 }
+
+VendorPricingOfferValue = int | float | str
+
+
+class VendorPricingOfferFieldChange(BaseModel):
+    previous: VendorPricingOfferValue | None = None
+    current: VendorPricingOfferValue | None = None
+
+
+class VendorPricingOfferProgress(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    offer_count: int = Field(ge=0)
+    invalid_offer_count: int = Field(ge=0)
+    latest_offer: dict[str, VendorPricingOfferValue] | None = None
+    latest_offer_owner_id: str | None = None
+    latest_offer_owner: str | None = None
+    previous_offer: dict[str, VendorPricingOfferValue] | None = None
+    previous_offer_owner_id: str | None = None
+    previous_offer_owner: str | None = None
+    changed_fields: dict[str, VendorPricingOfferFieldChange] = Field(default_factory=dict)
+    unchanged_fields: list[str] = Field(default_factory=list)
+    repeated_offer: bool = False
+    progress_status: Literal["no_offers", "first_offer", "changed", "repeated"]
+
+
+class VendorPricingContext(BaseModel):
+    """Internal model context; scenario-specific fields remain dynamically supplied."""
+
+    model_config = ConfigDict(extra="allow")
+
+    offer_progress: VendorPricingOfferProgress | None = None
 
 
 class VendorPricingStartRequest(BaseModel):
@@ -25,6 +58,7 @@ class VendorPricingStartRequest(BaseModel):
     currency: str = Field(default="INR", min_length=3, max_length=3)
     max_rounds: int = Field(default=8, strict=True, ge=1, le=30)
     vendor_names: list[str] | None = None
+    strategy: VendorPricingStrategy | None = None
 
     @field_validator("product")
     @classmethod
@@ -80,7 +114,11 @@ def validate_vendor_pricing_offer(offer: Any, requested_quantity: Any) -> dict[s
     for key, value in offer.items():
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"Vendor Pricing offer field '{key}' must be numeric")
-        if not math.isfinite(value):
+        try:
+            finite = math.isfinite(value)
+        except OverflowError:
+            finite = False
+        if not finite:
             raise ValueError(f"Vendor Pricing offer field '{key}' must be finite")
 
     if offer["unit_price"] <= 0:

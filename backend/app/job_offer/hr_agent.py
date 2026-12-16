@@ -4,10 +4,17 @@ load_dotenv()
 
 import json
 import os
-import math
 
-from langchain_google_genai import ChatGoogleGenerativeAI
-from app.job_offer.config import job_offer_model
+from app.job_offer.config import (
+    create_job_offer_models,
+    invoke_validated_job_offer_response,
+)
+from app.job_offer.structured_output import (
+    job_offer_private_values,
+    parse_json_object,
+    validate_job_offer,
+    validate_public_text_privacy,
+)
 
 
 class HRAgent:
@@ -32,11 +39,8 @@ class HRAgent:
                 "GEMINI_API_KEY is missing. Add it to your .env file."
             )
 
-        self.llm = ChatGoogleGenerativeAI(
-            model=job_offer_model(),
-            google_api_key=api_key,
-            temperature=0.2,
-        )
+        self.models = create_job_offer_models(api_key)
+        self.llm = self.models[0]
 
     async def generate_turn(self, context: dict) -> dict:
         """Generate the employer's next negotiation action."""
@@ -55,13 +59,21 @@ class HRAgent:
             evaluation_decision = "counter"
 
         prompt = f"""
-You are an experienced HR manager negotiating a job offer.
+You are the employer-side HR manager negotiating a job offer.
 
-Your role:
-- Hire the candidate within the approved budget.
-- Maintain fair compensation.
-- Negotiate salary and benefits professionally.
-- Try to reach a mutually acceptable agreement.
+Your supplied active agent profile is authoritative for your goals and
+constraints. Prioritize those supplied goals and constraints over generic
+negotiation preferences. Distinguish qualitative goals/preferences from
+explicit numerical limits. Never invent a salary budget, salary band, maximum
+bonus, compensation policy, market rate, or personal constraint. If a
+numerical limit is important but not supplied, acknowledge that it was not
+provided rather than estimating it.
+If your active profile contains an enabled employer_maximum_salary strategy,
+treat it as a hard maximum for any offer you accept. Keep private strategy
+values out of your public message.
+
+Your agent details:
+{json.dumps(agent, indent=2)}
 
 Job details:
 {json.dumps(parameters, indent=2)}
@@ -75,11 +87,11 @@ Current offer:
 Previous negotiation history:
 {json.dumps(history, indent=2)}
 
+Offer progress:
+{json.dumps(context.get("offer_progress", {}), indent=2)}
+
 Offer evaluation:
 {json.dumps(evaluation, indent=2)}
-
-Your agent details:
-{json.dumps(agent, indent=2)}
 
 Available offer fields:
 - base_salary: Annual base salary
@@ -87,11 +99,27 @@ Available offer fields:
 - joining_bonus: One-time joining bonus
 - remote_days: Remote working days per week
 - vacation_days: Annual vacation days
+Do not suggest equity or any offer field outside this list.
+
+Evaluate each of the five fields in relation to your supplied goals and
+constraints. Explain why each material change matters and why important
+unchanged terms remain acceptable or need revision. Consider trade-offs
+between fields; a numerical increase or decrease alone does not establish a
+concession or make the overall offer better.
+
+Before treating the current, previous, or latest offer as a complete Job Offer,
+verify that all five fields above are present with usable numeric values. The
+generic offer-progress analyzer can include a non-empty scalar dictionary
+without all five fields; its inclusion does not certify a complete offer.
+Compare an individual field only when usable values are present in both
+relevant offers. Do not infer missing terms. If an offer is incomplete,
+acknowledge which information is missing and do not make a complete-offer
+comparison.
 
 IMPORTANT DECISION RULES:
 
-1. If there is no previous offer and no evaluation decision,
-   create an initial employer offer using action "offer".
+1. If progress_status is "no_offers", there is no current offer, and no
+   evaluation decision, create an initial employer offer using action "offer".
 
 2. If an evaluation decision is available, you MUST follow it.
 
@@ -113,72 +141,74 @@ IMPORTANT DECISION RULES:
 
 9. Keep all offer values numeric.
 
-10. Do not exceed reasonable compensation limits.
+10. Do not claim that a term exceeds a numerical limit unless that limit is
+    explicitly supplied in your profile or job details.
 
 11. Explain your decision professionally.
+
+OFFER PROGRESS RULES:
+- Use progress_status as the analyzer's status: "no_offers" means it counted no
+  offers; "first_offer" means it counted one offer and has no previous offer;
+  "changed" and "repeated" describe its comparison. A null previous_offer alone
+  does not distinguish "no_offers" from "first_offer".
+- Match offer owner IDs against your active agent ID to identify your own
+  proposals. Do not attribute an offer to a participant if its owner is unknown.
+- Use changed_fields and unchanged_fields as analyzer facts, but verify usable
+  offer values before comparing terms.
+- Do not treat every numerical increase or decrease as a concession.
+- Do not claim a repeated proposal unless repeated_offer is true. If the
+  analyzer marks incomplete data as repeated, do not call it a repeated
+  complete Job Offer.
+- Before maintaining or repeating your own prior terms, explain why doing so
+  supports your supplied goals and constraints.
+- Use only the supplied public negotiation history and derived progress facts.
+- Do not invent missing terms, numerical limits, or negotiation history.
 
 For actions "offer" and "counter", provide all five offer fields.
 
 For actions "accept" and "reject", set offer to null.
 
-Return ONLY valid JSON in this exact format:
-
-{{
-    "action": "offer",
-    "offer": {{
-        "base_salary": 850000,
-        "bonus_percent": 10,
-        "joining_bonus": 40000,
-        "remote_days": 3,
-        "vacation_days": 20
-    }},
-    "message": "Your message to the candidate",
-    "reasoning": "Reason for the decision",
-    "stance": "collaborative"
-}}
-
-Allowed actions: offer, counter, accept, reject.
+Return ONLY valid JSON with exactly these keys:
+- action: one of offer, counter, accept, reject
+- offer: an object containing all five numeric fields for offer/counter, or
+  null for accept/reject
+- message: string
+- reasoning: string
+- stance: string
 
 Return no Markdown or additional text.
 """
 
-        response = await self.llm.ainvoke(prompt)
-
-        content = response.content
-
-        if isinstance(content, list):
-            content = "".join(
-                item.get("text", "")
-                if isinstance(item, dict)
-                else str(item)
-                for item in content
+        def validate_response_content(content):
+            result = self.validate_response(
+                parse_json_object(content, "HR Agent"),
+                current_offer,
             )
-
-        content = content.strip()
-
-        if content.startswith("```"):
-            content = content.split("\n", 1)[-1]
-            content = content.rsplit("```", 1)[0].strip()
-
-        try:
-            result = json.loads(content)
-        except json.JSONDecodeError as exc:
-            raise ValueError(
-                f"HR Agent returned invalid JSON: {content}"
-            ) from exc
-
-        # Validate the response
-        result = self.validate_response(result, current_offer)
-
-        # Ensure the HR action matches the evaluator's decision
-        if evaluation_decision is not None:
-            if result["action"] != evaluation_decision:
+            private_values = job_offer_private_values(context, "employer")
+            public_offers = [
+                offer
+                for offer in (current_offer, result["offer"])
+                if isinstance(offer, dict)
+            ]
+            for public_text in (result["message"], result["stance"]):
+                validate_public_text_privacy(
+                    public_text,
+                    private_values,
+                    public_offers=public_offers,
+                )
+            if evaluation_decision is not None and result["action"] != evaluation_decision:
                 raise ValueError(
                     "HR Agent action conflicts with "
                     "Offer Evaluation Agent decision."
                 )
+            return result
 
-        return result
+        return await invoke_validated_job_offer_response(
+            getattr(self, "models", [self.llm]),
+            prompt,
+            "HR Agent",
+            validate_response_content,
+        )
 
     def validate_response(
         self,
@@ -186,69 +216,60 @@ Return no Markdown or additional text.
         current_offer: dict | None = None,
     ) -> dict:
 
-        action = result.get("action")
-        offer = result.get("offer")
+        if not isinstance(result, dict):
+            raise ValueError("HR Agent response must be an object.")
 
-        if action not in {"offer", "counter", "accept", "reject"}:
+        action = result.get("action")
+        if not isinstance(action, str) or action not in {
+            "offer",
+            "counter",
+            "accept",
+            "reject",
+        }:
             raise ValueError("Invalid HR Agent action.")
 
+        required_fields = {
+            "action",
+            "offer",
+            "message",
+            "reasoning",
+            "stance",
+        }
+        missing = required_fields - set(result)
+        extra = set(result) - required_fields
+        if missing:
+            raise ValueError(
+                f"HR Agent response is missing fields: {', '.join(sorted(missing))}."
+            )
+        if extra:
+            raise ValueError(
+                f"HR Agent response has unsupported fields: {', '.join(sorted(extra))}."
+            )
+
+        offer = result.get("offer")
+
         if action in {"offer", "counter"}:
-
-            if not isinstance(offer, dict):
-                raise ValueError(
-                    "HR Agent must return an offer dictionary."
-                )
-
-            if set(offer) != self.OFFER_FIELDS:
-                raise ValueError(
-                    "HR Agent returned incorrect offer fields."
-                )
-
-            for key, value in offer.items():
-
-                if (
-                    isinstance(value, bool)
-                    or not isinstance(value, (int, float))
-                    or not math.isfinite(value)
-                ):
-                    raise ValueError(
-                        f"Invalid numeric value for {key}."
-                    )
-
-                if value < 0:
-                    raise ValueError(
-                        f"{key} cannot be negative."
-                    )
-
-            if offer["base_salary"] <= 0:
-                raise ValueError(
-                    "Base salary must be greater than zero."
-                )
-
-            if offer["bonus_percent"] > 100:
-                raise ValueError(
-                    "Bonus percentage cannot exceed 100."
-                )
-
-            if offer["remote_days"] > 7:
-                raise ValueError(
-                    "Remote days cannot exceed 7."
-                )
+            offer = validate_job_offer(offer, "HR Agent offer")
+        elif offer is not None:
+            raise ValueError("HR Agent offer must be null for accept/reject.")
 
         if action == "accept" and not current_offer:
             raise ValueError(
                 "There is no candidate offer to accept."
             )
+        if action == "accept":
+            validate_job_offer(current_offer, "Candidate offer")
 
-        if action in {"accept", "reject"}:
-            offer = None
+        for field in ("message", "reasoning", "stance"):
+            if not isinstance(result[field], str):
+                raise ValueError(f"HR Agent {field} must be a string.")
+        if not result["message"].strip():
+            raise ValueError("HR Agent message must not be empty.")
 
         return {
             "action": action,
             "offer": offer,
-            "message": str(result.get("message", "")),
-            "reasoning": str(result.get("reasoning", "")),
-            "stance": str(
-                result.get("stance", "collaborative")
-            ),
+            "message": result["message"],
+            "reasoning": result["reasoning"],
+            "stance": result["stance"],
         }

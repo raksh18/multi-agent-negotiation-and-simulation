@@ -1,6 +1,7 @@
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from app.schemas.strategy import NegotiationStrategy
 
 
 Personality = Literal["aggressive", "collaborative", "risk-averse"]
@@ -16,6 +17,7 @@ class AgentDefinition(BaseModel):
     goals: list[str] = Field(default_factory=list)
     constraints: list[str] = Field(default_factory=list)
     personality: Personality = "collaborative"
+    strategy: NegotiationStrategy | None = None
     type: Literal["human", "ai"] | None = None
     is_human: bool | None = None
 
@@ -31,10 +33,13 @@ class AgentDefinition(BaseModel):
 
 
 class FrontendAgentOverride(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     id: str = Field(min_length=1)
     name: str = Field(min_length=1)
     goals: list[str] = Field(default_factory=list)
     personality: Personality = "collaborative"
+    strategy: NegotiationStrategy | None = None
 
     @field_validator("id", "name")
     @classmethod
@@ -52,6 +57,7 @@ class FrontendNegotiationStartRequest(BaseModel):
     max_rounds: int = Field(default=10, gt=0)
     parameters: dict[str, str | int | float] = Field(default_factory=dict)
     agents: list[FrontendAgentOverride] = Field(min_length=1)
+    strategy: NegotiationStrategy | None = None
 
     @model_validator(mode="after")
     def unique_agent_ids(self):
@@ -66,6 +72,8 @@ class NegotiationStartRequest(BaseModel):
     mode: Literal["sim", "practice"]
     agents: list[AgentDefinition] = Field(min_length=1)
     max_rounds: int = Field(default=10, gt=0)
+    strategy: NegotiationStrategy | None = None
+    parameters: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def unique_agent_ids(self):
