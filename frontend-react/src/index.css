@@ -1,17 +1,55 @@
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
 @layer base {
-  body { @apply bg-paper font-sans text-ink antialiased; }
-  h1, h2, h3 { @apply font-display; }
-  :focus-visible { @apply outline outline-2 outline-offset-2 outline-teal; }
+  :root {
+    color-scheme: dark;
+  }
+
+  body {
+    @apply bg-[#0B1120] font-sans text-slate-100 antialiased;
+  }
+
+  h1, h2, h3 {
+    @apply font-display tracking-tight;
+  }
+
+  :focus-visible {
+    @apply outline outline-2 outline-offset-2 outline-blue-400;
+  }
+
+  ::selection {
+    @apply bg-indigo-500/30 text-white;
+  }
 }
+
 @layer components {
-  .card { @apply rounded-lg border border-line bg-white; }
-  .btn { @apply inline-flex items-center justify-center gap-2 rounded-md px-4 py-2 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50; }
-  .btn-primary { @apply btn bg-teal text-white hover:bg-teal-dark; }
-  .btn-ghost { @apply btn border border-line bg-white text-ink hover:bg-paper; }
-  .input { @apply w-full rounded-md border border-line bg-white px-3 py-2 text-sm placeholder:text-ink-faint; }
+  .card {
+    @apply rounded-xl border border-slate-700/60 bg-[#151F32] text-slate-100 shadow-lg shadow-black/10;
+  }
+
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm font-medium transition-all duration-200 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-primary {
+    @apply btn bg-indigo-600 text-white shadow-md shadow-indigo-950/30 hover:bg-indigo-500;
+  }
+
+  .btn-ghost {
+    @apply btn border border-slate-700 bg-slate-800/60 text-slate-200 hover:bg-slate-700;
+  }
+
+  .input {
+    @apply w-full rounded-lg border border-slate-700 bg-[#101827] px-3 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-indigo-400 focus:outline-none;
+  }
 }
-@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
