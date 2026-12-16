@@ -5,7 +5,7 @@ import os
 
 from app.schemas.budget import BudgetAllocation, BudgetAllocationResponse, BudgetRequest, ValidationResult
 from app.services.budget_validator import allocation_to_offer, fix_rounding_drift, validate_offer
-from app.services.llm import structured_call
+from app.services.llm import LLMAttemptBudget, structured_call
 
 SYSTEM = """You are a project budget planning agent. Split a fixed total budget across cost categories.
 Rules:
@@ -32,6 +32,12 @@ def _prompt(req: BudgetRequest, errors: list[str] | None) -> str:
 
 class BudgetAllocationService:
     def __init__(self, model: str | None = None, max_attempts: int = 3):
+        if (
+            isinstance(max_attempts, bool)
+            or not isinstance(max_attempts, int)
+            or max_attempts < 1
+        ):
+            raise ValueError("max_attempts must be a positive integer")
         self.model = model if model is not None else os.getenv("LLM_MODEL_PROJECT_BUDGET")
         raw_fallbacks = os.getenv("LLM_FALLBACK_MODELS_PROJECT_BUDGET", "")
         self.fallback_models = [name.strip() for name in raw_fallbacks.split(",") if name.strip()]
@@ -56,13 +62,15 @@ class BudgetAllocationService:
                 "LLM_FALLBACK_MODELS_PROJECT_BUDGET must contain only Gemini models."
             )
 
-        for attempt in range(1, self.max_attempts + 1):
+        attempt_budget = LLMAttemptBudget.from_config(self.max_attempts)
+        while attempt_budget.remaining > 0:
             allocation = await structured_call(
                 BudgetAllocation,
                 SYSTEM,
                 _prompt(req, errors),
                 model=self.model,
                 fallback_models=self.fallback_models,
+                attempt_budget=attempt_budget,
             )
             offer, dupes = allocation_to_offer(allocation)
             offer = fix_rounding_drift(offer, req.total_budget)
@@ -76,5 +84,6 @@ class BudgetAllocationService:
 
         assert allocation is not None and result is not None
         pct = {k: round(v / req.total_budget * 100, 2) for k, v in offer.items()}
-        return BudgetAllocationResponse(allocation=allocation, validation=result, attempts=attempt,
+        attempts = attempt_budget.limit - attempt_budget.remaining
+        return BudgetAllocationResponse(allocation=allocation, validation=result, attempts=attempts,
                                         offer=offer, percent_of_total=pct)

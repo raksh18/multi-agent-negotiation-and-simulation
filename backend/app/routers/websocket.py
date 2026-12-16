@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import logging
 import math
+from threading import RLock
 from functools import lru_cache
 from typing import Any
 
@@ -16,17 +17,24 @@ from app.integrations.llm_agent import LLMConfigurationError
 from app.orchestrator.agent import (
     AgentTurnError,
     NegotiationNotFoundError,
+    StaleAgentTurnError,
 )
 from app.orchestrator.deadlock import deadlock_context
 from app.schemas.negotiation import (
     ClientStartEvent,
     HumanTurnEvent,
 )
-from app.schemas.vendor_pricing import validate_vendor_pricing_offer
 from app.services.negotiation_service import (
+    _has_private_strategy_data,
+    _has_private_vendor_data,
+    _include_reasoning,
+    is_private_strategy_validation_error,
+    public_action_error_message,
     _turn_from_event,
     orchestrator,
+    validate_scenario_action_offer,
 )
+from app.services.strategy_service import bounded_counteroffer_decision
 
 
 router = APIRouter(
@@ -37,6 +45,51 @@ router = APIRouter(
 logger = logging.getLogger(__name__)
 
 _session_drivers: dict[str, asyncio.Lock] = {}
+_session_driver_waiters: dict[str, int] = {}
+_session_drivers_registry_lock = RLock()
+_MAX_STALE_AI_RETRIES = 1
+
+
+def _log_private_strategy_rejection(
+    negotiation_id: str,
+    scenario_id: str | None,
+    agent_id: str | None = None,
+) -> None:
+    logger.warning(
+        "event=private_strategy_action_rejected negotiation_id=%s "
+        "scenario_id=%s agent_id=%s "
+        "error_category=PrivateStrategyValidationError",
+        negotiation_id,
+        scenario_id or "unknown",
+        agent_id or "unknown",
+    )
+
+
+def _has_private_ai_context(state: dict[str, Any]) -> bool:
+    return (
+        state.get("negotiation_visibility") == "private"
+        or _has_private_vendor_data(state)
+        or _has_private_strategy_data(state)
+    )
+
+
+def _log_unexpected_websocket_failure(
+    event: str,
+    negotiation_id: str,
+    state: dict[str, Any] | None,
+    current: dict[str, Any] | None,
+    exc: Exception,
+) -> None:
+    logger.error(
+        "event=%s negotiation_id=%s scenario_id=%s agent_id=%s "
+        "error_category=%s",
+        event,
+        negotiation_id,
+        state.get("scenario_id") or "unknown" if isinstance(state, dict) else "unknown",
+        current.get("id") or "unknown" if isinstance(current, dict) else "unknown",
+        type(exc).__name__,
+    )
+
 
 @lru_cache(maxsize=1)
 def _get_job_offer_agents():
@@ -53,10 +106,27 @@ def _get_ai_agents(state: dict):
 
 
 def _driver_lock(negotiation_id: str) -> asyncio.Lock:
-    return _session_drivers.setdefault(
-        negotiation_id,
-        asyncio.Lock(),
-    )
+    with _session_drivers_registry_lock:
+        lock = _session_drivers.setdefault(
+            negotiation_id,
+            asyncio.Lock(),
+        )
+        _session_driver_waiters[negotiation_id] = (
+            _session_driver_waiters.get(negotiation_id, 0) + 1
+        )
+        return lock
+
+
+def _release_driver_lock(negotiation_id: str) -> None:
+    with _session_drivers_registry_lock:
+        waiters = _session_driver_waiters.get(negotiation_id, 0)
+        if waiters <= 1:
+            _session_driver_waiters.pop(negotiation_id, None)
+            lock = _session_drivers.get(negotiation_id)
+            if lock is not None and not lock.locked():
+                _session_drivers.pop(negotiation_id, None)
+        else:
+            _session_driver_waiters[negotiation_id] = waiters - 1
 
 
 def _frontend_status(status: str) -> str:
@@ -85,7 +155,10 @@ def _metrics(state: dict) -> dict[str, Any]:
         and not isinstance(result.get("satisfaction"), bool)
         and isinstance(result.get("satisfaction"), (int, float))
     }
-    if state.get("negotiation_visibility") == "private":
+    if (
+        state.get("negotiation_visibility") == "private"
+        or _has_private_vendor_data(state)
+    ):
         satisfaction = {}
 
     stances = {}
@@ -120,8 +193,48 @@ async def _send(
         return False
 
 
+async def _receive_human_input_or_state_change(
+    websocket: WebSocket,
+    change_event: asyncio.Event,
+) -> tuple[str | None, bool]:
+    receive_task = asyncio.create_task(websocket.receive_text())
+    change_task = asyncio.create_task(change_event.wait())
+    tasks = (receive_task, change_task)
+    try:
+        done, _ = await asyncio.wait(
+            tasks,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if change_task in done:
+            if not receive_task.done():
+                receive_task.cancel()
+            await asyncio.gather(receive_task, return_exceptions=True)
+            return None, True
+
+        change_task.cancel()
+        await asyncio.gather(change_task, return_exceptions=True)
+        return receive_task.result(), False
+    except asyncio.CancelledError as exc:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        raise WebSocketDisconnect(code=1000) from exc
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        current_task = asyncio.current_task()
+        if current_task is None or current_task.cancelling() == 0:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
 def _ai_error_message(exc: Exception, state: dict) -> str:
-    if state.get("negotiation_visibility") != "private":
+    if (
+        state.get("negotiation_visibility") != "private"
+        and not _has_private_vendor_data(state)
+        and not _has_private_strategy_data(state)
+        and not is_private_strategy_validation_error(exc)
+    ):
         return f"AI turn failed: {exc}"
     # Configuration failures have fixed, actionable messages and do not include
     # model prompts. Other provider/validation exceptions may echo private input.
@@ -129,6 +242,8 @@ def _ai_error_message(exc: Exception, state: dict) -> str:
         "Reasoning Agent action conflicts with Offer Evaluation Agent decision"
     ):
         return f"AI turn failed: {exc}"
+    if is_private_strategy_validation_error(exc):
+        return "AI turn failed because the proposed action violates a configured negotiation constraint."
     return "AI turn failed. See server logs for details."
 
 
@@ -158,6 +273,7 @@ def _ai_context(
         ),
         "history": state.get("history", []),
         "offer_fields": state.get("offer_fields", []),
+        "strategy": state.get("strategy"),
         "evaluation": evaluation,
         "offer_evaluation": evaluation,
         "deadlock": deadlock_context(state),
@@ -180,9 +296,29 @@ def _validate_ai_turn(result: Any) -> dict[str, Any]:
             "Reasoning agent must return an object"
         )
 
+    required_fields = {
+        "action",
+        "offer",
+        "message",
+        "reasoning",
+        "stance",
+    }
+    missing = required_fields - set(result)
+    extra = set(result) - required_fields
+    if missing:
+        raise ValueError(
+            "Reasoning agent response is missing fields: "
+            f"{', '.join(sorted(missing))}"
+        )
+    if extra:
+        raise ValueError(
+            "Reasoning agent response has unsupported fields: "
+            f"{', '.join(sorted(extra))}"
+        )
+
     action = result.get("action")
 
-    if action not in {
+    if not isinstance(action, str) or action not in {
         "offer",
         "counter",
         "counteroffer",
@@ -209,6 +345,19 @@ def _validate_ai_turn(result: Any) -> dict[str, Any]:
             "Reasoning agent offer must be an object"
         )
 
+    if action in {"accept", "reject"} and offer is not None:
+        raise ValueError(
+            "Reasoning agent offer must be null for accept/reject actions"
+        )
+
+    for field in ("message", "reasoning", "stance"):
+        if not isinstance(result[field], str):
+            raise ValueError(
+                f"Reasoning agent {field} must be a string"
+            )
+    if not result["message"].strip():
+        raise ValueError("Reasoning agent message must not be empty")
+
     return {
         "action": (
             "counter"
@@ -216,17 +365,9 @@ def _validate_ai_turn(result: Any) -> dict[str, Any]:
             else action
         ),
         "offer": offer,
-        "message": str(result.get("message", "")),
-        "reasoning": (
-            result.get("reasoning")
-            if isinstance(result.get("reasoning"), str)
-            else None
-        ),
-        "stance": (
-            result.get("stance")
-            if isinstance(result.get("stance"), str)
-            else None
-        ),
+        "message": result["message"],
+        "reasoning": result["reasoning"],
+        "stance": result["stance"],
     }
 
 
@@ -236,26 +377,34 @@ def _validated_report_evaluation(
 ) -> dict[str, Any] | None:
 
     if not isinstance(result, dict):
+        raise ValueError(
+            "Offer Evaluation Agent report metrics must be an object"
+        )
+
+    if "agents" not in result and "concession_timeline" not in result:
         return None
 
     raw_agents = result.get("agents")
     raw_timeline = result.get("concession_timeline")
 
-    if not isinstance(raw_agents, dict):
-        return None
-
-    if not isinstance(raw_timeline, list):
-        return None
+    if not isinstance(raw_agents, dict) or not isinstance(raw_timeline, list):
+        raise ValueError(
+            "Offer Evaluation Agent returned invalid report metrics"
+        )
 
     agents = {}
 
     for agent_id, item in raw_agents.items():
 
-        if agent_id not in agent_ids:
-            return None
+        if not isinstance(agent_id, str) or agent_id not in agent_ids:
+            raise ValueError(
+                "Offer Evaluation Agent returned metrics for an unknown agent"
+            )
 
         if not isinstance(item, dict):
-            return None
+            raise ValueError(
+                "Offer Evaluation Agent returned invalid agent metrics"
+            )
 
         satisfaction = item.get("satisfaction")
         concessions = item.get("concessions_made")
@@ -267,7 +416,9 @@ def _validated_report_evaluation(
                 or not math.isfinite(satisfaction)
                 or not 0 <= satisfaction <= 100
             ):
-                return None
+                raise ValueError(
+                    "Offer Evaluation Agent returned invalid satisfaction metrics"
+                )
 
         if concessions is not None:
             if (
@@ -275,7 +426,9 @@ def _validated_report_evaluation(
                 or not isinstance(concessions, int)
                 or concessions < 0
             ):
-                return None
+                raise ValueError(
+                    "Offer Evaluation Agent returned invalid concession metrics"
+                )
 
         agents[agent_id] = {
             "satisfaction": satisfaction,
@@ -292,10 +445,17 @@ def _validated_report_evaluation(
     for point in raw_timeline:
 
         if not isinstance(point, dict):
-            return None
+            raise ValueError(
+                "Offer Evaluation Agent returned an invalid concession timeline"
+            )
 
-        if point.get("agent_id") not in agent_ids:
-            return None
+        if (
+            not isinstance(point.get("agent_id"), str)
+            or point["agent_id"] not in agent_ids
+        ):
+            raise ValueError(
+                "Offer Evaluation Agent returned a timeline for an unknown agent"
+            )
 
         value = point.get("value")
         round_number = point.get("round")
@@ -305,14 +465,18 @@ def _validated_report_evaluation(
             or not isinstance(value, (int, float))
             or not math.isfinite(value)
         ):
-            return None
+            raise ValueError(
+                "Offer Evaluation Agent returned an invalid timeline value"
+            )
 
         if (
             isinstance(round_number, bool)
             or not isinstance(round_number, int)
             or round_number < 1
         ):
-            return None
+            raise ValueError(
+                "Offer Evaluation Agent returned an invalid timeline round"
+            )
 
         timeline.append({
             "round": round_number,
@@ -351,7 +515,7 @@ async def _emit_turn_and_metrics(
             "turn": _turn_from_event(
                 event,
                 agent_by_id,
-                include_reasoning=latest_state.get("negotiation_visibility") != "private",
+                include_reasoning=_include_reasoning(latest_state),
             ),
         },
     ):
@@ -411,6 +575,7 @@ async def _run_ai_turn(
     negotiation_id: str,
     current: dict,
     state: dict,
+    expected_action_revision: int,
     agents: tuple | None = None,
 ):
 
@@ -422,6 +587,7 @@ async def _run_ai_turn(
         )
 
     evaluation_context = None
+    report_evaluation = None
 
     if (
         state.get("current_offer") is not None
@@ -446,7 +612,7 @@ async def _run_ai_turn(
 
         decision = evaluation_context.get("decision")
 
-        if decision not in {
+        if not isinstance(decision, str) or decision not in {
             "accept",
             "reject",
             "counter",
@@ -464,12 +630,6 @@ async def _run_ai_turn(
             },
         )
 
-        if report_evaluation is not None:
-            orchestrator.store_evaluation(
-                negotiation_id,
-                report_evaluation,
-            )
-
     raw_turn = await _call_provider(
         reasoning_agent.generate_turn,
         _ai_context(
@@ -481,14 +641,23 @@ async def _run_ai_turn(
 
     ai_turn = _validate_ai_turn(raw_turn)
 
-    if (
-        state.get("scenario_id") == "vendor-pricing"
-        and ai_turn["action"] in {"offer", "counter"}
-    ):
-        validate_vendor_pricing_offer(
-            ai_turn["offer"],
-            state.get("parameters", {}).get("quantity"),
-        )
+    validate_scenario_action_offer(
+        state,
+        ai_turn["action"],
+        ai_turn["offer"],
+        defer_project_budget_validation=state.get("scenario_id") == "project-budget",
+    )
+
+    ai_turn = bounded_counteroffer_decision(
+        state,
+        current["id"],
+        ai_turn,
+    )
+    validate_scenario_action_offer(
+        state,
+        ai_turn["action"],
+        ai_turn["offer"],
+    )
 
     if evaluation_context is not None:
 
@@ -497,13 +666,18 @@ async def _run_ai_turn(
         if decision == "counteroffer":
             decision = "counter"
 
-        if ai_turn["action"] != decision:
+        strategy_generated_rejection = (
+            raw_turn.get("action") not in (None, "reject")
+            and ai_turn["action"] == "reject"
+        )
+
+        if not strategy_generated_rejection and ai_turn["action"] != decision:
             raise ValueError(
                 "Reasoning Agent action conflicts with "
                 "Offer Evaluation Agent decision"
             )
 
-    return orchestrator.record_action(
+    return orchestrator.record_ai_action(
         negotiation_id=negotiation_id,
         agent_id=current["id"],
         action=ai_turn["action"],
@@ -511,6 +685,8 @@ async def _run_ai_turn(
         message=ai_turn["message"],
         reasoning=ai_turn["reasoning"],
         stance=ai_turn["stance"],
+        evaluation=report_evaluation,
+        expected_action_revision=expected_action_revision,
     )
 
 
@@ -519,6 +695,10 @@ async def negotiation_socket(
     websocket: WebSocket,
     negotiation_id: str,
 ):
+    change_event = None
+    driver_lock_acquired = False
+    state: dict[str, Any] | None = None
+    current: dict[str, Any] | None = None
 
     try:
         initial_state = orchestrator.get_negotiation(
@@ -582,13 +762,31 @@ async def negotiation_socket(
             )
 
             await websocket.close(code=4409)
+            _release_driver_lock(negotiation_id)
             return
 
+        driver_lock_acquired = True
         async with driver_lock:
 
-            state = orchestrator.get_negotiation(
+            change_event = orchestrator.state_manager.subscribe_to_changes(
                 negotiation_id
             )
+            state = orchestrator.state_manager.snapshot(
+                negotiation_id
+            )
+            if state is None:
+                await _send(
+                    websocket,
+                    {
+                        "type": "error",
+                        "message": "Negotiation not found",
+                        "recoverable": False,
+                    },
+                )
+                return
+
+            initial_history = tuple(state.get("history", []))
+            replayed_history_count = len(initial_history)
 
             agent_by_id = {
                 agent["id"]: agent
@@ -596,7 +794,7 @@ async def negotiation_socket(
             }
 
             # Replay existing transcript.
-            for event in state.get("history", []):
+            for event in initial_history:
 
                 if not await _send(
                     websocket,
@@ -605,38 +803,61 @@ async def negotiation_socket(
                         "turn": _turn_from_event(
                             event,
                             agent_by_id,
-                            include_reasoning=state.get("negotiation_visibility") != "private",
+                            include_reasoning=_include_reasoning(state),
                         ),
                     },
                 ):
                     return
 
-            if not await _send(
-                websocket,
-                {
-                    "type": "metrics",
-                    "metrics": _metrics(state),
-                },
-            ):
-                return
-
-            # IMPORTANT:
-            # If negotiation already ended, replay final status
-            # and close normally. Do not restart AI turns.
-            if state["status"] != "active":
-
-                await _terminal_events(
-                    websocket,
-                    state,
-                )
-
-                return
+            initial_metrics_pending = True
+            initial_replay_sync = True
+            stale_ai_retries = 0
 
             while True:
 
-                state = orchestrator.get_negotiation(
-                    negotiation_id
+                context = orchestrator.state_manager.snapshot_with_current_agent(
+                    negotiation_id,
+                    change_event,
                 )
+                if context is None:
+                    await _send(
+                        websocket,
+                        {
+                            "type": "error",
+                            "message": "Negotiation not found",
+                            "recoverable": False,
+                        },
+                    )
+                    return
+                state, current, action_revision = context
+
+                if initial_replay_sync:
+                    history = state.get("history", [])
+                    new_history = history[replayed_history_count:]
+                    for event in new_history:
+                        if not await _send(
+                            websocket,
+                            {
+                                "type": "turn",
+                                "turn": _turn_from_event(
+                                    event,
+                                    agent_by_id,
+                                    include_reasoning=_include_reasoning(state),
+                                ),
+                            },
+                        ):
+                            return
+                    initial_replay_sync = False
+                    if initial_metrics_pending or new_history:
+                        if not await _send(
+                            websocket,
+                            {
+                                "type": "metrics",
+                                "metrics": _metrics(state),
+                            },
+                        ):
+                            return
+                    initial_metrics_pending = False
 
                 if state["status"] != "active":
                     await _terminal_events(
@@ -645,11 +866,24 @@ async def negotiation_socket(
                     )
                     return
 
-                current = orchestrator.get_current_turn(
-                    negotiation_id
-                )
-
                 if current is None:
+                    latest_state = orchestrator.get_negotiation(
+                        negotiation_id
+                    )
+                    if latest_state["status"] != "active":
+                        await _terminal_events(
+                            websocket,
+                            latest_state,
+                        )
+                    else:
+                        await _send(
+                            websocket,
+                            {
+                                "type": "error",
+                                "message": "Negotiation has no current participant",
+                                "recoverable": False,
+                            },
+                        )
                     return
 
                 # -------------------------
@@ -669,7 +903,83 @@ async def negotiation_socket(
 
                     while True:
 
-                        raw = await websocket.receive_text()
+                        raw, state_changed = (
+                            await _receive_human_input_or_state_change(
+                                websocket,
+                                change_event,
+                            )
+                        )
+
+                        latest_context = (
+                            orchestrator.state_manager.snapshot_with_current_agent(
+                                negotiation_id,
+                                change_event,
+                            )
+                        )
+                        if latest_context is None:
+                            await _send(
+                                websocket,
+                                {
+                                    "type": "error",
+                                    "message": "Negotiation not found",
+                                    "recoverable": False,
+                                },
+                            )
+                            return
+
+                        latest_state, latest_current, latest_revision = (
+                            latest_context
+                        )
+                        if latest_state["status"] != "active":
+                            await _terminal_events(
+                                websocket,
+                                latest_state,
+                            )
+                            return
+
+                        if state_changed:
+                            if (
+                                latest_revision != action_revision
+                                or latest_current is None
+                                or latest_current["id"] != current["id"]
+                            ):
+                                if not await _send(
+                                    websocket,
+                                    {
+                                        "type": "error",
+                                        "message": (
+                                            "Negotiation changed while "
+                                            "waiting for human input"
+                                        ),
+                                        "recoverable": True,
+                                        "agent_id": current["id"],
+                                    },
+                                ):
+                                    return
+                                return
+                            continue
+
+                        if (
+                            latest_revision != action_revision
+                            or latest_current is None
+                            or latest_current["id"] != current["id"]
+                        ):
+                            if not await _send(
+                                websocket,
+                                {
+                                    "type": "error",
+                                    "message": (
+                                        "Human input is stale because the "
+                                        "negotiation changed"
+                                    ),
+                                    "recoverable": True,
+                                    "agent_id": current["id"],
+                                },
+                            ):
+                                return
+                            return
+
+                        state, current, action_revision = latest_context
 
                         try:
                             human_event = (
@@ -698,14 +1008,14 @@ async def negotiation_socket(
 
                         try:
 
-                            if (
-                                state.get("scenario_id") == "vendor-pricing"
-                                and human_event.action in {"offer", "counter", "counteroffer"}
-                            ):
-                                validate_vendor_pricing_offer(
-                                    human_event.offer,
-                                    state.get("parameters", {}).get("quantity"),
-                                )
+                            validate_scenario_action_offer(
+                                state,
+                                human_event.action,
+                                human_event.offer,
+                                defer_project_budget_validation=(
+                                    state.get("scenario_id") == "project-budget"
+                                ),
+                            )
                             result = orchestrator.record_action(
                                 negotiation_id=negotiation_id,
                                 agent_id=current["id"],
@@ -715,17 +1025,119 @@ async def negotiation_socket(
                                 client_action_id=(
                                     human_event.client_action_id
                                 ),
+                                expected_action_revision=action_revision,
                             )
 
                             break
 
-                        except (AgentTurnError, ValueError) as exc:
+                        except StaleAgentTurnError:
+                            latest_context = (
+                                orchestrator.state_manager.snapshot_with_current_agent(
+                                    negotiation_id,
+                                    change_event,
+                                )
+                            )
+                            if latest_context is None:
+                                await _send(
+                                    websocket,
+                                    {
+                                        "type": "error",
+                                        "message": "Negotiation not found",
+                                        "recoverable": False,
+                                    },
+                                )
+                                return
+                            latest_state, _, _ = latest_context
+                            if latest_state["status"] != "active":
+                                await _terminal_events(
+                                    websocket,
+                                    latest_state,
+                                )
+                                return
+                            if not await _send(
+                                websocket,
+                                {
+                                    "type": "error",
+                                    "message": (
+                                        "Human input is stale because the "
+                                        "negotiation changed"
+                                    ),
+                                    "recoverable": True,
+                                    "agent_id": current["id"],
+                                },
+                            ):
+                                return
+                            return
+
+                        except Exception as exc:
+                            if not isinstance(exc, (AgentTurnError, ValueError)) and not (
+                                is_private_strategy_validation_error(exc)
+                            ):
+                                raise
+                            if is_private_strategy_validation_error(exc):
+                                _log_private_strategy_rejection(
+                                    negotiation_id,
+                                    state.get("scenario_id"),
+                                    current["id"],
+                                )
+                            elif _has_private_ai_context(state):
+                                _log_unexpected_websocket_failure(
+                                    "websocket_human_action_failed",
+                                    negotiation_id,
+                                    state,
+                                    current,
+                                    exc,
+                                )
+                            latest_context = (
+                                orchestrator.state_manager.snapshot_with_current_agent(
+                                    negotiation_id,
+                                    change_event,
+                                )
+                            )
+                            if latest_context is None:
+                                await _send(
+                                    websocket,
+                                    {
+                                        "type": "error",
+                                        "message": "Negotiation not found",
+                                        "recoverable": False,
+                                    },
+                                )
+                                return
+                            latest_state, latest_current, latest_revision = (
+                                latest_context
+                            )
+                            if latest_state["status"] != "active":
+                                await _terminal_events(
+                                    websocket,
+                                    latest_state,
+                                )
+                                return
+                            if (
+                                latest_revision != action_revision
+                                or latest_current is None
+                                or latest_current["id"] != current["id"]
+                            ):
+                                if not await _send(
+                                    websocket,
+                                    {
+                                        "type": "error",
+                                        "message": (
+                                            "Human input is stale because the "
+                                            "negotiation changed"
+                                        ),
+                                        "recoverable": True,
+                                        "agent_id": current["id"],
+                                    },
+                                ):
+                                    return
+                                return
 
                             if not await _send(
                                 websocket,
                                 {
                                     "type": "error",
-                                    "message": str(exc),
+                                    "message": public_action_error_message(exc),
                                     "recoverable": True,
                                     "agent_id": current["id"],
                                 },
@@ -737,6 +1149,7 @@ async def negotiation_socket(
                         result,
                     ):
                         return
+                    stale_ai_retries = 0
 
                 # -------------------------
                 # AI TURN
@@ -785,15 +1198,82 @@ async def negotiation_socket(
                             negotiation_id,
                             current,
                             state,
+                            expected_action_revision=action_revision,
                             agents=ai_agents,
                         )
 
+                    except StaleAgentTurnError as exc:
+                        latest_context = (
+                            orchestrator.state_manager.snapshot_with_current_agent(
+                                negotiation_id,
+                                change_event,
+                            )
+                        )
+                        if latest_context is None:
+                            await _send(
+                                websocket,
+                                {
+                                    "type": "error",
+                                    "message": _ai_error_message(exc, state),
+                                    "recoverable": False,
+                                },
+                            )
+                            return
+
+                        latest_state, _, _ = latest_context
+                        if latest_state["status"] != "active":
+                            await _send(
+                                websocket,
+                                {
+                                    "type": "error",
+                                    "message": _ai_error_message(exc, state),
+                                    "recoverable": False,
+                                },
+                            )
+                            await _terminal_events(
+                                websocket,
+                                latest_state,
+                            )
+                            return
+
+                        stale_ai_retries += 1
+                        if stale_ai_retries <= _MAX_STALE_AI_RETRIES:
+                            continue
+
+                        await _send(
+                            websocket,
+                            {
+                                "type": "error",
+                                "message": _ai_error_message(exc, state),
+                                "recoverable": True,
+                            },
+                        )
+                        return
+
                     except Exception as exc:
 
-                        logger.exception(
-                            "AI turn failed for negotiation %s",
-                            negotiation_id,
-                        )
+                        if is_private_strategy_validation_error(exc):
+                            _log_private_strategy_rejection(
+                                negotiation_id,
+                                state.get("scenario_id"),
+                                current["id"],
+                            )
+                        elif _has_private_ai_context(state):
+                            _log_unexpected_websocket_failure(
+                                "websocket_ai_turn_failed",
+                                negotiation_id,
+                                state,
+                                current,
+                                exc,
+                            )
+                        else:
+                            _log_unexpected_websocket_failure(
+                                "websocket_ai_turn_failed",
+                                negotiation_id,
+                                state,
+                                current,
+                                exc,
+                            )
 
                         await _send(
                             websocket,
@@ -804,6 +1284,15 @@ async def negotiation_socket(
                             },
                         )
 
+                        latest_state = orchestrator.get_negotiation(
+                            negotiation_id
+                        )
+                        if latest_state["status"] != "active":
+                            await _terminal_events(
+                                websocket,
+                                latest_state,
+                            )
+
                         return
 
                     if not await _emit_turn_and_metrics(
@@ -811,6 +1300,7 @@ async def negotiation_socket(
                         result,
                     ):
                         return
+                    stale_ai_retries = 0
 
                 # Refresh state after every turn.
                 state = orchestrator.get_negotiation(
@@ -833,23 +1323,41 @@ async def negotiation_socket(
             negotiation_id,
         )
 
-    except Exception:
-
-        logger.exception(
-            "Unexpected WebSocket failure for negotiation %s",
-            negotiation_id,
-        )
+    except Exception as exc:
+        if is_private_strategy_validation_error(exc):
+            _log_private_strategy_rejection(
+                negotiation_id,
+                state.get("scenario_id") if isinstance(state, dict) else None,
+                current.get("id") if isinstance(current, dict) else None,
+            )
+            error_message = public_action_error_message(exc)
+        else:
+            _log_unexpected_websocket_failure(
+                "websocket_unexpected_failure",
+                negotiation_id,
+                state,
+                current,
+                exc,
+            )
+            error_message = "Negotiation stream failed"
 
         await _send(
             websocket,
             {
                 "type": "error",
-                "message": "Negotiation stream failed",
+                "message": error_message,
                 "recoverable": False,
             },
         )
 
     finally:
+        if change_event is not None:
+            orchestrator.state_manager.unsubscribe_from_changes(
+                negotiation_id,
+                change_event,
+            )
+        if driver_lock_acquired:
+            _release_driver_lock(negotiation_id)
 
         # Do not change negotiation status here.
         # History and state remain available for transcript replay.

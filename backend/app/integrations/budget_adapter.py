@@ -4,15 +4,21 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
+import math
 import os
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from app.orchestrator.budget_agent import BudgetAgent
-from app.schemas.budget import BudgetContext, CategoryRule, HistoryItem
+from app.schemas.budget import (
+    BudgetContext,
+    BudgetOfferProgress,
+    HistoryItem,
+)
+from app.services.offer_progress import analyze_offer_progress
 from app.services.scenario_service import get_scenario_by_id
+from app.services.strategy_service import project_budget_rules
 
 logger = logging.getLogger(__name__)
 
@@ -47,19 +53,22 @@ def _numbers(offer: Any) -> dict[str, float] | None:
         result = {}
 
         for key, value in offer.items():
-            if isinstance(value, bool):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
                 return None
 
-            number = float(value)
+            try:
+                number = float(value)
+            except OverflowError:
+                return None
 
-            if not __import__("math").isfinite(number):
+            if not math.isfinite(number):
                 return None
 
             result[str(key)] = number
 
         return result
 
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return None
 
 
@@ -154,49 +163,73 @@ def context_to_budget(
         )
     )
 
-    fields = scenario_data.get("offer_fields", [])
+    fields = context.get("offer_fields")
+    if not isinstance(fields, list) or not fields:
+        fields = scenario_data.get("offer_fields", [])
 
     if not fields:
         raise ValueError("Budget scenario has no configured offer fields")
 
-    categories = []
-
+    normalized_fields = []
     for field in fields:
         if isinstance(field, dict):
             name = field.get("key") or field.get("name")
-        else:
-            name = str(field)
-
-        if name:
-            categories.append(
-                CategoryRule(name=str(name))
-            )
-
-    if not categories:
+            if name:
+                normalized_fields.append({**field, "key": str(name)})
+        elif isinstance(field, str) and field:
+            normalized_fields.append({"key": field})
+    if not normalized_fields:
         raise ValueError("Could not determine budget categories")
 
-    history: list[HistoryItem] = []
+    agent_id = str(_get(agent_data, "id", "agent_id", default="agent"))
+    strategy_state = {
+        "scenario_id": scenario_id,
+        "parameters": params,
+        "offer_fields": normalized_fields,
+        "strategy": context.get("strategy"),
+        "agents": [agent_data] if isinstance(agent_data, dict) else [],
+    }
+    categories, _ = project_budget_rules(strategy_state, agent_id)
 
-    for item in _get(
+    raw_history = _get(
         context,
         "history",
         "turns",
         default=[],
-    ) or []:
+    ) or []
+    try:
+        history_events = list(raw_history)
+    except TypeError:
+        logger.warning("Ignoring malformed budget history")
+        history_events = []
+
+    offer_progress = BudgetOfferProgress.model_validate(
+        analyze_offer_progress(history_events)
+    )
+    history: list[HistoryItem] = []
+
+    for item in history_events:
 
         try:
+            if not isinstance(item, dict):
+                raise ValueError("History item must be an object")
+
+            action = _get(item, "action")
+            if action == "counteroffer":
+                action = "counter"
+
             history.append(
                 HistoryItem(
-                    round=int(_get(item, "round", default=0)),
-                    agent_id=str(_get(item, "agent_id", default="")),
-                    agent_name=str(_get(item, "agent_name", default="")),
-                    action=_get(item, "action", default="offer"),
-                    message=str(_get(item, "message", default="")),
+                    round=int(item["round"]),
+                    agent_id=item["agent_id"],
+                    agent_name=_get(item, "agent", "agent_name"),
+                    action=action,
+                    message=item["message"],
                     offer=_numbers(_get(item, "offer")),
                 )
             )
 
-        except (ValueError, TypeError):
+        except (KeyError, ValueError, TypeError):
             logger.warning("Skipping malformed budget history item")
 
     budget_context = BudgetContext(
@@ -209,6 +242,7 @@ def context_to_budget(
         max_rounds=int(_get(context, "max_rounds", default=10)),
         history=history,
         last_offer=last_offer,
+        offer_progress=offer_progress,
     )
 
     return budget_context, agent
@@ -291,19 +325,14 @@ def evaluate_offer(context: dict) -> dict:
 def _debug(context: dict) -> None:
 
     if os.getenv("BUDGET_DEBUG_CONTEXT") == "1":
-        print(
-            "\n========== BUDGET AGENT CONTEXT ==========",
-            flush=True,
-        )
-
-        print(
-            json.dumps(context, indent=2, default=str),
-            flush=True,
-        )
-
-        print(
-            "==========================================\n",
-            flush=True,
+        agent = context.get("agent")
+        logger.info(
+            "event=project_budget_context_debug negotiation_id=%s "
+            "scenario_id=%s agent_id=%s round=%s",
+            context.get("negotiation_id") or "unknown",
+            context.get("scenario_id") or "unknown",
+            agent.get("id") or "unknown" if isinstance(agent, dict) else "unknown",
+            context.get("current_round") or "unknown",
         )
 
 

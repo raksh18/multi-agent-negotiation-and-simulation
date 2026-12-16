@@ -3,8 +3,15 @@ import json
 import os
 
 from dotenv import load_dotenv
-from langchain_google_genai import ChatGoogleGenerativeAI
-from app.job_offer.config import job_offer_model
+from app.job_offer.config import (
+    create_job_offer_models,
+    invoke_validated_job_offer_response,
+)
+from app.job_offer.context import evaluation_context
+from app.job_offer.structured_output import (
+    parse_json_object,
+    validate_job_offer,
+)
 
 load_dotenv()
 
@@ -25,15 +32,13 @@ class JobOfferEvaluationAgent:
                 "GEMINI_API_KEY is missing. Check your .env file."
             )
 
-        self.llm = ChatGoogleGenerativeAI(
-            model=job_offer_model(),
-            google_api_key=api_key,
-            temperature=0.2,
-        )
+        self.models = create_job_offer_models(api_key)
+        self.llm = self.models[0]
 
     async def evaluate_offer(self, context: dict) -> dict:
         """Evaluate the current offer and decide the next action."""
 
+        context = evaluation_context(context)
         agent = context.get("agent", {})
         agent_id = agent.get("id")
 
@@ -44,10 +49,11 @@ class JobOfferEvaluationAgent:
 
         current_offer = context.get("current_offer")
 
-        if not isinstance(current_offer, dict):
-            raise ValueError(
-                "A valid current offer is required for evaluation."
-            )
+        validate_job_offer(
+            current_offer,
+            "Current Job Offer",
+            require_complete=False,
+        )
 
         offer_agent_id = context.get("current_offer_agent_id")
 
@@ -68,6 +74,16 @@ currently active negotiating agent.
 
 CURRENT RECEIVING AGENT:
 {json.dumps(agent, indent=2)}
+
+Treat the supplied receiving-agent profile as authoritative for that agent's
+goals and constraints. Distinguish qualitative goals/preferences from explicit
+numerical limits. Do not invent salary limits, budgets, maximum bonuses,
+compensation policies, or personal preferences. If an important numerical
+constraint was not supplied, acknowledge that it is unavailable.
+
+If the receiving-agent profile contains an enabled candidate_minimum_salary
+or employer_maximum_salary strategy, treat that reservation as a hard bound
+and never recommend acceptance outside it.
 
 ALL AGENTS:
 {json.dumps(agents, indent=2)}
@@ -90,60 +106,76 @@ MAXIMUM ROUNDS:
 NEGOTIATION HISTORY:
 {json.dumps(history, indent=2)}
 
+OFFER PROGRESS:
+{json.dumps(context.get("offer_progress", {}), indent=2)}
+
 EVALUATION RULES:
 
-1. Evaluate the offer from the receiving agent's perspective.
-2. Consider that agent's goals, constraints and personality.
-3. Consider the complete offer, not only the base salary.
-4. Use only information available in the supplied context.
-5. Do not invent salary limits, budgets or personal preferences.
-6. Choose "accept" if the offer reasonably satisfies the
-   receiving agent's goals and constraints.
-7. Choose "counter" if the offer is negotiable but needs
-   improvement.
-8. Choose "reject" if the offer clearly violates an important
-   constraint or is unacceptable.
-9. Consider previous negotiation rounds before deciding.
+1. Evaluate from the currently active receiving agent's perspective, not the
+   offer submitter's perspective.
+2. Explicitly assess base_salary, bonus_percent, joining_bonus, remote_days,
+   and vacation_days against the receiving agent's supplied goals and
+   constraints. Consider their combined trade-offs; no one field alone
+   determines whether the complete offer is acceptable.
+3. Use only information available in the supplied context. Do not infer missing
+   terms, numerical limits, or preferences.
+4. Before making a complete-offer comparison, verify that CURRENT OFFER
+   contains all five supported fields with usable numeric values. Generic
+   offer-progress data may contain a non-empty scalar dictionary missing some
+   fields; analyzer inclusion does not make it a complete Job Offer.
+5. Compare an individual field only when usable values are present in both
+   relevant offers. Do not infer missing terms. If CURRENT OFFER is partial,
+   identify missing fields and acknowledge that a complete-offer assessment is
+   limited. Do not treat missing fields alone as proof that a constraint was
+   violated.
+6. Choose "accept" only when all five supported fields are complete and the
+   terms reasonably satisfy the receiving agent's supplied goals and constraints.
+7. Choose "counter" when the offer is negotiable but needs improvement
+   supported by those goals and constraints.
+8. Choose "reject" only when available terms support that the offer is
+   unacceptable or conflicts with an explicitly supplied important constraint.
+9. Consider previous negotiation rounds before deciding. Do not accept merely
+   because the negotiation is near its final round.
 10. Be fair and explain the decision briefly.
 
-Return ONLY valid JSON in this exact format:
+OFFER PROGRESS RULES:
+- Use progress_status as the analyzer's status: "no_offers" means it counted no
+  offers; "first_offer" means it counted one offer and has no previous offer;
+  "changed" and "repeated" describe its comparison. A null previous_offer alone
+  does not distinguish "no_offers" from "first_offer".
+- Match previous/latest owner IDs against the receiving agent's ID to identify
+  which proposals are theirs. Do not attribute an offer if its owner is unknown.
+- Use changed_fields and unchanged_fields only as analyzer-derived facts, and
+  verify usable values before comparing individual terms.
+- Do not treat every numerical increase or decrease as a concession.
+- Do not claim a repeated proposal unless repeated_offer is true. If incomplete
+  data is marked repeated, do not call it a repeated complete Job Offer.
+- Before recommending that the receiving agent maintain or repeat its own
+  prior terms, explain why doing so is supported by its goals and constraints.
+- Use only the supplied public negotiation history and derived progress facts.
+- Do not invent missing terms, numerical limits, or negotiation history.
 
-{{
-    "decision": "counter",
-    "reasoning": "The offer is reasonable but needs improvement."
-}}
-
-Allowed decisions: accept, reject, counter.
+Return ONLY valid JSON with exactly these keys:
+- decision: one of accept, reject, counter
+- reasoning: string
 
 Do not return Markdown or additional text.
 """
 
-        response = await self.llm.ainvoke(prompt)
-
-        content = response.content
-
-        if isinstance(content, list):
-            content = "".join(
-                item.get("text", "")
-                if isinstance(item, dict)
-                else str(item)
-                for item in content
+        def validate_response_content(content):
+            result = self.validate_result(
+                parse_json_object(content, "Evaluation Agent")
             )
+            if result["decision"] == "accept":
+                validate_job_offer(current_offer, "Accepted Job Offer")
+            return result
 
-        content = content.strip()
-
-        if content.startswith("```"):
-            content = content.split("\n", 1)[-1]
-            content = content.rsplit("```", 1)[0].strip()
-
-        try:
-            result = json.loads(content)
-        except json.JSONDecodeError as exc:
-            raise ValueError(
-                f"Evaluation Agent returned invalid JSON: {content}"
-            ) from exc
-
-        return self.validate_result(result)
+        return await invoke_validated_job_offer_response(
+            getattr(self, "models", [self.llm]),
+            prompt,
+            "Evaluation Agent",
+            validate_response_content,
+        )
 
     def validate_result(self, result: dict) -> dict:
         """Validate the evaluator's decision."""
@@ -153,20 +185,34 @@ Do not return Markdown or additional text.
                 "Evaluation Agent must return a dictionary."
             )
 
+        required_fields = {"decision", "reasoning"}
+        missing = required_fields - set(result)
+        extra = set(result) - required_fields
+        if missing:
+            raise ValueError(
+                "Evaluation Agent response is missing fields: "
+                f"{', '.join(sorted(missing))}."
+            )
+        if extra:
+            raise ValueError(
+                "Evaluation Agent response has unsupported fields: "
+                f"{', '.join(sorted(extra))}."
+            )
+
         decision = result.get("decision")
 
         if decision == "counteroffer":
             decision = "counter"
 
-        if decision not in self.ALLOWED_DECISIONS:
+        if not isinstance(decision, str) or decision not in self.ALLOWED_DECISIONS:
             raise ValueError(
                 "Invalid evaluation decision. "
                 "Expected accept, reject, or counter."
             )
+        if not isinstance(result["reasoning"], str):
+            raise ValueError("Evaluation Agent reasoning must be a string.")
 
         return {
             "decision": decision,
-            "reasoning": str(
-                result.get("reasoning", "")
-            ),
+            "reasoning": result["reasoning"],
         }
