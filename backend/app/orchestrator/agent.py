@@ -1,6 +1,7 @@
 from copy import deepcopy
 import math
 
+from app.orchestrator.deadlock import DeadlockManager
 from app.orchestrator.history_manager import HistoryManager
 from app.orchestrator.state_manager import StateManager
 from app.orchestrator.turn_manager import TurnManager
@@ -28,6 +29,7 @@ class OrchestratorAgent:
         self.state_manager = StateManager()
         self.turn_manager = TurnManager()
         self.history_manager = HistoryManager()
+        self.deadlock_manager = DeadlockManager()
 
     def start_negotiation(
         self,

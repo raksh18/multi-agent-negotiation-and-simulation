@@ -525,3 +525,16 @@ class BudgetAgent:
             raise AgentTurnError(
                 "LLM_MODEL_PROJECT_BUDGET is not set. Configure it in your .env."
             )
+        if not self.model.lower().startswith("gemini/"):
+            raise AgentTurnError(
+                "LLM_MODEL_PROJECT_BUDGET must use the Gemini provider."
+            )
+        invalid = [
+            model
+            for model in self.fallback_models
+            if not model.lower().startswith("gemini/")
+        ]
+        if invalid:
+            raise AgentTurnError(
+                "LLM_FALLBACK_MODELS_PROJECT_BUDGET must contain only Gemini models."
+            )
