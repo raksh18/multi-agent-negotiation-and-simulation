@@ -671,3 +671,9 @@ Scenario-specific integrations handle the behavior required by each negotiation 
 This makes it easier to add new negotiation scenarios without rebuilding the entire backend.
 
 **The key idea: One shared negotiation engine, multiple negotiation scenarios, and scenario-specific AI integrations.**
+
+
+## License
+
+This project is licensed under the MIT License.
+See the [LICENSE](LICENSE) file for details.
